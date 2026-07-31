@@ -1666,11 +1666,11 @@ impl MessagesStream {
                 if self.blocks.len() >= MAX_CONTENT_BLOCKS {
                     bail!("SSE content block 超过 {MAX_CONTENT_BLOCKS} 个限制")
                 }
-                let block = event
+                let mut block = event
                     .get("content_block")
                     .cloned()
                     .context("content_block_start 缺少 content_block")?;
-                validate_messages_stream_block_start(&block)?;
+                validate_messages_stream_block_start(&mut block)?;
                 let initial_text = if block.get("type").and_then(Value::as_str) == Some("text") {
                     block
                         .get("text")
@@ -1758,16 +1758,21 @@ impl MessagesStream {
                     bail!("SSE content_block_stop 没有对应的打开 block")
                 }
                 if let Some(partial) = self.partial_json.remove(&index) {
-                    let input: Value =
-                        serde_json::from_str(&partial).context("tool input JSON 拼接失败")?;
-                    if !input.is_object() {
-                        bail!("stream tool_use input 必须是 object")
+                    // An all-whitespace accumulation means the provider
+                    // streamed an empty input_json_delta for a no-argument
+                    // call; keep the block-start input (normalized to {}).
+                    if !partial.trim().is_empty() {
+                        let input: Value =
+                            serde_json::from_str(&partial).context("tool input JSON 拼接失败")?;
+                        if !input.is_object() {
+                            bail!("stream tool_use input 必须是 object")
+                        }
+                        self.blocks
+                            .get_mut(&index)
+                            .and_then(Value::as_object_mut)
+                            .context("tool_use content block 不是 object")?
+                            .insert("input".into(), input);
                     }
-                    self.blocks
-                        .get_mut(&index)
-                        .and_then(Value::as_object_mut)
-                        .context("tool_use content block 不是 object")?
-                        .insert("input".into(), input);
                 }
                 if self
                     .blocks
@@ -1860,7 +1865,7 @@ impl MessagesStream {
     }
 }
 
-fn validate_messages_stream_block_start(block: &Value) -> Result<()> {
+fn validate_messages_stream_block_start(block: &mut Value) -> Result<()> {
     let block_type = require_nonempty_string(block, "type", "Messages content block")?;
     match block_type {
         "text" => {
@@ -1868,7 +1873,23 @@ fn validate_messages_stream_block_start(block: &Value) -> Result<()> {
                 bail!("Messages text block 必须包含 string text")
             }
         }
-        "tool_use" => validate_messages_tool_use(block)?,
+        "tool_use" => {
+            require_nonempty_string(block, "id", "Messages tool_use")?;
+            require_nonempty_string(block, "name", "Messages tool_use")?;
+            // Proxies converting from delta-based dialects may omit the input
+            // object at block start because it arrives via input_json_delta;
+            // normalize to {} so downstream validation stays uniform.
+            match block.get("input") {
+                Some(Value::Object(_)) => {}
+                None | Some(Value::Null) => {
+                    block
+                        .as_object_mut()
+                        .context("Messages tool_use block 不是 object")?
+                        .insert("input".into(), json!({}));
+                }
+                Some(_) => bail!("Messages tool_use input 若存在必须是 object"),
+            }
+        }
         "thinking" => {
             if !block.get("thinking").is_some_and(Value::is_string) {
                 bail!("Messages thinking block 必须包含 string thinking")
@@ -5604,6 +5625,70 @@ mod tests {
         assert_eq!(usage.input_tokens, 7);
         assert_eq!(usage.output_tokens, 3);
         assert_eq!(usage.cache_read_input_tokens, 2);
+    }
+
+    #[test]
+    fn messages_stream_tolerates_empty_tool_input_streaming() {
+        let mut stream = StreamDecoder::new(ApiFormat::Messages).unwrap();
+        stream
+            .apply(
+                json!({"type":"message_start","message":{
+                    "type":"message","role":"assistant","id":"msg-1","content":[],"usage":null
+                }}),
+                None,
+            )
+            .unwrap();
+        // Block start without an input object plus an empty input_json_delta.
+        stream
+            .apply(
+                json!({"type":"content_block_start","index":0,"content_block":{
+                    "type":"tool_use","id":"tool-1","name":"ListTools"
+                }}),
+                None,
+            )
+            .unwrap();
+        stream
+            .apply(
+                json!({"type":"content_block_delta","index":0,"delta":{
+                    "type":"input_json_delta","partial_json":""
+                }}),
+                None,
+            )
+            .unwrap();
+        stream
+            .apply(json!({"type":"content_block_stop","index":0}), None)
+            .unwrap();
+        stream
+            .apply(
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":null}),
+                None,
+            )
+            .unwrap();
+        stream.apply(json!({"type":"message_stop"}), None).unwrap();
+        let response = stream.finish().unwrap();
+        assert_eq!(response.content[0]["name"], "ListTools");
+        assert_eq!(response.content[0]["input"], json!({}));
+
+        // A non-object input at block start stays rejected.
+        let mut rejected = StreamDecoder::new(ApiFormat::Messages).unwrap();
+        rejected
+            .apply(
+                json!({"type":"message_start","message":{
+                    "type":"message","role":"assistant","id":"msg-2","content":[],"usage":null
+                }}),
+                None,
+            )
+            .unwrap();
+        assert!(
+            rejected
+                .apply(
+                    json!({"type":"content_block_start","index":0,"content_block":{
+                        "type":"tool_use","id":"tool-1","name":"ListTools","input":"nope"
+                    }}),
+                    None,
+                )
+                .is_err()
+        );
     }
 
     #[test]
