@@ -1343,6 +1343,24 @@ impl StreamingMarkdown {
         &self.sanitized_source
     }
 
+    /// Re-wraps buffered source at a new column width. Only safe while the
+    /// caller has not yet committed rendered lines to the terminal, because
+    /// stable line indices from earlier frames no longer apply afterwards.
+    pub fn set_columns(&mut self, columns: usize) {
+        let next = normalized_options(MarkdownRenderOptions {
+            columns,
+            ..self.options
+        });
+        if next.columns == self.options.columns {
+            return;
+        }
+        self.options = next;
+        self.stable_prefix_end = 0;
+        self.stable = RenderedMarkdown::default();
+        self.unstable = RenderedMarkdown::default();
+        self.refresh();
+    }
+
     pub fn finish(&self) -> RenderedMarkdown {
         render_sanitized_markdown(&self.sanitized_source, self.options)
     }
@@ -1663,5 +1681,18 @@ mod tests {
         let new = stream.replace("replacement");
         assert_eq!(new.stable_prefix_end, 0);
         assert_eq!(new.combined().plain_text(), "replacement");
+    }
+
+    #[test]
+    fn set_columns_rewraps_buffered_source() {
+        let source = format!("{}\n\ntail", "word ".repeat(20));
+        let mut stream = StreamingMarkdown::new(options(80));
+        stream.append(&source);
+        stream.set_columns(24);
+        assert_eq!(stream.finish(), render_markdown(&source, options(24)));
+        // Same width is a no-op and never disturbs streaming state.
+        let before = stream.frame();
+        stream.set_columns(24);
+        assert_eq!(stream.frame(), before);
     }
 }

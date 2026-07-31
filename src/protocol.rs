@@ -1489,10 +1489,12 @@ fn response_id(value: &Value) -> String {
 
 fn parse_arguments(value: Option<&Value>) -> Result<Value> {
     let parsed = match value {
+        // A missing arguments field stays fail-closed (it can indicate a
+        // truncated response), but providers legitimately send "" for tool
+        // calls whose schema needs no parameters; schema validation at
+        // execution still rejects calls that required input.
         None | Some(Value::Null) => bail!("工具 arguments 缺失"),
-        Some(Value::String(arguments)) if arguments.trim().is_empty() => {
-            bail!("工具 arguments 不能为空")
-        }
+        Some(Value::String(arguments)) if arguments.trim().is_empty() => Ok(json!({})),
         Some(Value::String(arguments)) => {
             check_tool_argument_bytes(arguments.len())?;
             serde_json::from_str(arguments).context("工具 arguments 不是有效 JSON")
@@ -2040,7 +2042,7 @@ impl ChatStream {
                             .as_object()
                             .context("Chat tool_call.function 必须是 object")?;
                         if let Some(name) = function.get("name").and_then(Value::as_str) {
-                            target.name.push_str(name);
+                            append_tool_call_name(&mut target.name, name);
                         }
                         if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
                             append_tool_argument_delta(&mut target.arguments, arguments)?;
@@ -2059,7 +2061,7 @@ impl ChatStream {
                 let target = self.calls.entry(0).or_default();
                 target.id.get_or_insert_with(|| "call_0".to_owned());
                 if let Some(name) = function.get("name").and_then(Value::as_str) {
-                    target.name.push_str(name);
+                    append_tool_call_name(&mut target.name, name);
                 }
                 if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
                     append_tool_argument_delta(&mut target.arguments, arguments)?;
@@ -2160,22 +2162,37 @@ fn validate_repeated_chat_terminal_choice(
     if choice.contains_key("error") {
         bail!("Chat terminal usage choice 不得包含 error 字段")
     }
-    let delta = choice
-        .get("delta")
-        .and_then(Value::as_object)
-        .context("Chat terminal usage choice 必须包含 delta object")?;
-    if delta.len() != 2
-        || delta.get("role").and_then(Value::as_str) != Some("assistant")
-        || delta.get("content").and_then(Value::as_str) != Some("")
-    {
-        bail!("Chat terminal usage choice delta 必须严格为空 assistant 文本")
+    // Providers replay the terminal delta as {}, {"role":...}, with a null
+    // content, or omit it entirely; only content-bearing fields make the
+    // replay unsafe.
+    if let Some(delta) = choice.get("delta").filter(|value| !value.is_null()) {
+        let delta = delta
+            .as_object()
+            .context("Chat terminal usage choice delta 必须是 object")?;
+        for (field, value) in delta {
+            match field.as_str() {
+                "role" => {
+                    if value.as_str() != Some("assistant") {
+                        bail!("Chat terminal usage choice delta role 必须是 assistant")
+                    }
+                }
+                "content" => {
+                    if !value.is_null() && value.as_str() != Some("") {
+                        bail!("Chat terminal usage choice delta 不得携带新内容")
+                    }
+                }
+                _ => bail!("Chat terminal usage choice delta 包含不支持的字段 {field}"),
+            }
+        }
     }
-    let repeated_reason = choice
-        .get("finish_reason")
-        .and_then(Value::as_str)
-        .context("Chat terminal usage choice 缺少 string finish_reason")?;
-    if repeated_reason != raw_stop_reason {
-        bail!("Chat terminal usage choice 改变了 finish_reason")
+    let repeated_reason = choice.get("finish_reason").filter(|value| !value.is_null());
+    if let Some(reason) = repeated_reason {
+        let reason = reason
+            .as_str()
+            .context("Chat terminal usage choice finish_reason 必须是 string 或 null")?;
+        if reason != raw_stop_reason {
+            bail!("Chat terminal usage choice 改变了 finish_reason")
+        }
     }
     if choice
         .get("native_finish_reason")
@@ -2306,6 +2323,7 @@ pub(crate) struct ResponsesStream {
     added_items: BTreeSet<usize>,
     completed_items: BTreeSet<usize>,
     final_response: Option<Value>,
+    event_usage: Option<Usage>,
     created: bool,
     terminal: bool,
     saw_done: bool,
@@ -2331,6 +2349,12 @@ impl ResponsesStream {
         self.validate_sequence(event_type, &event)?;
         if response_event_requires_created(event_type) && !self.created {
             bail!("Responses event {event_type} 出现在 response.created 之前")
+        }
+        // Some providers report cumulative usage on non-terminal response
+        // snapshots but omit it from the final envelope; remember the latest
+        // seen so finish() never undercounts.
+        if let Some(usage) = responses_usage(event.pointer("/response/usage")) {
+            self.event_usage = Some(usage);
         }
         if let Some(response_id) = event.get("response_id").and_then(Value::as_str) {
             set_consistent_string(&mut self.id, response_id, "Responses response id")?;
@@ -2975,20 +2999,26 @@ impl ResponsesStream {
             Some(_) => bail!("Responses terminal response output 必须是 array"),
             None => {}
         }
+        let event_usage = self.event_usage;
         let mut response = self
             .final_response
             .context("Responses terminal event 缺少完整 response")?;
         match response.get("output") {
-            Some(Value::Array(_)) => return parse_responses_response(&response),
+            Some(Value::Array(_)) => {}
             Some(_) => bail!("Responses terminal response output 必须是 array"),
-            None => {}
+            None => {
+                let output = self.items.into_values().collect::<Vec<_>>();
+                response
+                    .as_object_mut()
+                    .context("Responses terminal response 必须是 object")?
+                    .insert("output".into(), Value::Array(output));
+            }
         }
-        let output = self.items.into_values().collect::<Vec<_>>();
-        response
-            .as_object_mut()
-            .context("Responses terminal response 必须是 object")?
-            .insert("output".into(), Value::Array(output));
-        parse_responses_response(&response)
+        let mut parsed = parse_responses_response(&response)?;
+        if parsed.usage.is_none() {
+            parsed.usage = event_usage;
+        }
+        Ok(parsed)
     }
 }
 
@@ -3246,6 +3276,25 @@ fn append_tool_argument_delta(target: &mut String, delta: &str) -> Result<()> {
     check_tool_argument_bytes(size)?;
     target.push_str(delta);
     Ok(())
+}
+
+// Some providers resend the function name on later chunks (exact copies or
+// cumulative snapshots) instead of omitting it; blind concatenation would
+// corrupt the name (e.g. "ReadRead"). Genuinely chunked name pieces still
+// concatenate.
+fn append_tool_call_name(target: &mut String, delta: &str) {
+    if target.is_empty() {
+        target.push_str(delta);
+        return;
+    }
+    if delta == target {
+        return;
+    }
+    if delta.starts_with(target.as_str()) {
+        *target = delta.to_owned();
+        return;
+    }
+    target.push_str(delta);
 }
 
 fn replace_tool_argument_snapshot(target: &mut String, snapshot: &str, label: &str) -> Result<()> {
@@ -4246,6 +4295,148 @@ mod tests {
         assert_eq!(usage.input_tokens, 7);
         assert_eq!(usage.output_tokens, 9);
         assert_eq!(usage.cache_read_input_tokens, 5);
+    }
+
+    #[test]
+    fn chat_stream_tolerates_provider_replay_conventions() {
+        // A full function name resent on a later chunk must not concatenate.
+        let mut resent_name = StreamDecoder::new(ApiFormat::ChatCompletions).unwrap();
+        resent_name
+            .apply(
+                json!({"id":"chat-1","choices":[{"index":0,"delta":{"tool_calls":[
+                    {"index":0,"id":"c1","function":{"name":"Read","arguments":"{\"path\":"}}
+                ]},"finish_reason":null}]}),
+                None,
+            )
+            .unwrap();
+        resent_name
+            .apply(
+                json!({"id":"chat-1","choices":[{"index":0,"delta":{"tool_calls":[
+                    {"index":0,"function":{"name":"Read","arguments":"\"a\"}"}}
+                ]},"finish_reason":"tool_calls"}]}),
+                None,
+            )
+            .unwrap();
+        resent_name.mark_done().unwrap();
+        let response = resent_name.finish().unwrap();
+        assert_eq!(response.content[0]["name"], "Read");
+        assert_eq!(response.content[0]["input"]["path"], "a");
+
+        // An empty arguments string on a completed call parses as {}.
+        let empty_arguments = parse_response(
+            ApiFormat::ChatCompletions,
+            json!({
+                "id":"chat-1","choices":[{"index":0,"message":{
+                    "role":"assistant","content":null,"tool_calls":[{
+                        "id":"call-1","type":"function",
+                        "function":{"name":"ListTools","arguments":""}
+                    }]
+                },"finish_reason":"tool_calls"}]
+            }),
+        )
+        .unwrap();
+        assert_eq!(empty_arguments.content[0]["input"], json!({}));
+
+        // Terminal usage replay with an empty delta and null finish_reason.
+        let mut empty_replay = StreamDecoder::new(ApiFormat::ChatCompletions).unwrap();
+        empty_replay
+            .apply(
+                json!({"id":"chat-1","choices":[{
+                    "index":0,"delta":{"content":"done"},"finish_reason":"stop"
+                }]}),
+                None,
+            )
+            .unwrap();
+        empty_replay
+            .apply(
+                json!({"id":"chat-1","choices":[{"index":0,"delta":{},"finish_reason":null}],
+                    "usage":{"prompt_tokens":7,"completion_tokens":9}}),
+                None,
+            )
+            .unwrap();
+        empty_replay.mark_done().unwrap();
+        let usage = empty_replay.finish().unwrap().usage.unwrap();
+        assert_eq!(usage.input_tokens, 7);
+        assert_eq!(usage.output_tokens, 9);
+
+        // Content-bearing replays stay rejected.
+        let mut content_replay = StreamDecoder::new(ApiFormat::ChatCompletions).unwrap();
+        content_replay
+            .apply(
+                json!({"id":"chat-1","choices":[{
+                    "index":0,"delta":{"content":"done"},"finish_reason":"stop"
+                }]}),
+                None,
+            )
+            .unwrap();
+        assert!(
+            content_replay
+                .apply(
+                    json!({"id":"chat-1","choices":[{
+                    "index":0,"delta":{"content":"more"},"finish_reason":"stop"
+                }],"usage":{"prompt_tokens":7,"completion_tokens":9}}),
+                    None,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn responses_stream_usage_falls_back_to_streamed_snapshots() {
+        let mut stream = StreamDecoder::new(ApiFormat::Responses).unwrap();
+        stream
+            .apply(
+                json!({"type":"response.created","response":{
+                    "id":"resp-1","status":"in_progress"
+                }}),
+                None,
+            )
+            .unwrap();
+        stream
+            .apply(
+                json!({"type":"response.in_progress","response":{
+                    "id":"resp-1","status":"in_progress",
+                    "usage":{"input_tokens":11,"output_tokens":3}
+                }}),
+                None,
+            )
+            .unwrap();
+        stream
+            .apply(
+                json!({"type":"response.output_item.added","output_index":0,"item":{
+                    "type":"function_call","id":"fc-1","call_id":"call-1",
+                    "name":"Read","arguments":"","status":"in_progress"
+                }}),
+                None,
+            )
+            .unwrap();
+        stream
+            .apply(
+                json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"}),
+                None,
+            )
+            .unwrap();
+        stream
+            .apply(
+                json!({"type":"response.output_item.done","output_index":0,"item":{
+                    "type":"function_call","id":"fc-1","call_id":"call-1",
+                    "name":"Read","arguments":"{}","status":"completed"
+                }}),
+                None,
+            )
+            .unwrap();
+        stream
+            .apply(
+                json!({"type":"response.done","response":{
+                    "id":"resp-1","status":"completed"
+                }}),
+                None,
+            )
+            .unwrap();
+        stream.mark_done().unwrap();
+        let usage = stream.finish().unwrap().usage.unwrap();
+        assert_eq!(usage.input_tokens, 11);
+        assert_eq!(usage.output_tokens, 3);
     }
 
     #[test]

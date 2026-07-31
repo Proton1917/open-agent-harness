@@ -1266,6 +1266,7 @@ impl ConversationUi {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        refresh_markdown_stream_columns(&mut state);
         let frame = append_bounded_fullscreen_stream(&mut state, text);
         finish_fullscreen_stream(&mut state);
         if state.fullscreen_guard.is_some() {
@@ -1480,6 +1481,23 @@ fn finish_fullscreen_stream(state: &mut OutputState) {
     state.fullscreen_stream.clear();
 }
 
+// Re-wraps the buffered assistant markdown at the live terminal width after a
+// mid-turn resize. Skipped once lines were committed to the scrollback: those
+// were wrapped at the old width and re-wrapping would desynchronize
+// `markdown_committed_lines`.
+fn refresh_markdown_stream_columns(state: &mut OutputState) {
+    if state.markdown_committed_lines != 0 {
+        return;
+    }
+    // Only rewrap on a definitive probe: falling back to a default width here
+    // would flap the wrap width whenever the size ioctl transiently fails.
+    if let Ok((columns, _)) = terminal::size() {
+        state
+            .markdown_stream
+            .set_columns(usize::from(columns).max(1));
+    }
+}
+
 fn reset_markdown_stream(state: &mut OutputState) {
     let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns));
     state.markdown_stream = StreamingMarkdown::new(MarkdownRenderOptions {
@@ -1544,6 +1562,7 @@ fn apply_fullscreen_event(state: &mut OutputState, event: &QueryEvent) {
         ))),
         QueryEvent::AssistantMessage { display_text, .. } => {
             state.fullscreen.set_status(None);
+            refresh_markdown_stream_columns(state);
             state.markdown_stream.replace(display_text);
             let rendered = state.markdown_stream.finish();
             state.final_markdown = Some(rendered.clone());
@@ -7549,13 +7568,11 @@ impl RenderedPicker {
 
         let visible_to = (state.visible_from + state.visible_count).min(options.len());
         let index_width = options.len().to_string().len();
-        let label_column_width = picker_label_column_width(
-            options,
-            current,
-            state.visible_from,
-            visible_to,
-            index_width,
-        );
+        // Width spans the full filtered list so the description column does not
+        // shift as scrolling reveals wider labels; rows are still clipped to the
+        // terminal width below.
+        let label_column_width =
+            picker_label_column_width(options, current, 0, options.len(), index_width);
         for (index, option) in options
             .iter()
             .enumerate()

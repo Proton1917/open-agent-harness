@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Tolerated benign real-provider stream conventions without weakening fail-closed integrity: resent or cumulative tool-call name chunks no longer concatenate into corrupt names, empty-string tool arguments parse as `{}` (absent arguments still fail), Chat terminal usage replays accept empty/partial deltas and null `finish_reason` while content-bearing replays stay rejected, and Responses usage falls back to the latest streamed snapshot when the terminal envelope omits it.
+- Kept the interactive picker description column stable while scrolling and re-wrapped streamed assistant markdown at the live terminal width after a mid-turn resize when no lines were committed yet.
 - Aligned the declared open surface with the provider-neutral general behavior of the static 2026-03-31 comparison snapshot; this does not claim identical source structure, prompts, assets, account behavior, or vendor-specific features.
 - Hardened permissions with atomic compound-shell analysis, nested/wrapper/expansion checks, canonical filesystem identities, `Read` deny filtering for `Glob`/`Grep`, Windows drive/UNC/device-path handling, fail-closed retryable rollback for concurrent sibling file overlap, and a non-prompting `dontAsk` mode that permits only explicit allows and intrinsically safe reads.
 - Added trusted multiple roots, first-touch nested `AGENTS.md`, transactional hot refresh after approved path-aware file-tool edits to `AGENTS.md`/project Skills, persistent shell cwd, worktree/session restoration, file-only rewind dry-run, isolated agent worktrees, durable cross-process agent resume, and explicit root-user approval before leaving plan mode.
