@@ -78,11 +78,12 @@ is accurate; “complete parity with the proprietary product” is not.
 - `/model` without arguments opens an independent provider-neutral Select
   surface. The current model starts focused and is appended when absent; up to
   ten options are visible, with wrap/page/navigation, numeric selection,
-  Enter confirmation, Esc cancellation, and double Ctrl-C/Ctrl-D exit. The
+  Enter confirmation, and Esc/Ctrl-C/Ctrl-D cancellation. The
   candidate catalog comes only from bounded trusted `models` settings;
   `/model <id>` remains available for an explicit model outside that catalog.
-- The composer uses the snapshot's 800 ms double-press window, saves a draft
-  before double-Esc clearing, restores resumed prompts into bounded Up/Down and
+- The composer clears or dismisses only local input state on Escape and never
+  maps repeated Escape, Ctrl-C, or Ctrl-D to process exit; `/exit` is the sole
+  interactive TUI exit command. It restores resumed prompts into bounded Up/Down and
   Ctrl-R history, and supports Ctrl-P/N edge navigation, undo, stash, a bounded
   kill ring with yank-pop, backslash/modified-Enter newlines, and Ctrl-G or
   Ctrl-X Ctrl-E external-editor handoff through a private temporary file.

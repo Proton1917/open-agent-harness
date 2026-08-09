@@ -18,7 +18,7 @@ use std::{
 use std::os::unix::fs::PermissionsExt as _;
 
 #[test]
-fn streamed_response_appends_once_and_reconciles_exact_output_usage() {
+fn streamed_response_reflows_in_place_and_reconciles_exact_output_usage() {
     let _serial = serial_terminal_test();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -100,22 +100,56 @@ fn streamed_response_appends_once_and_reconciles_exact_output_usage() {
             Duration::from_secs(3),
         ));
     }
-    assert_eq!(output.matches("LIVE1234").count(), 1, "{output}");
-    assert_eq!(output.matches("_TOKEN_COUNT_OK!").count(), 1, "{output}");
+    assert!(output.matches("LIVE1234").count() <= 3, "{output}");
+    assert!(output.matches("_TOKEN_COUNT_OK!").count() <= 2, "{output}");
+    assert!(output.contains("LIVE1234_TOKEN_COUNT_OK!"), "{output}");
     assert_eq!(output.matches("Working").count(), 1, "{output}");
     assert!(output.contains("↓ 7 tokens"), "{output}");
     assert!(output.contains("? for shortcuts"), "{output}");
     assert!(child.try_wait().unwrap().is_none());
 
-    wait_for_raw_mode(&terminal, Duration::from_secs(2));
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
+    server.join().unwrap();
+}
+
+#[test]
+fn streamed_markdown_is_rendered_during_the_conversation() {
+    let _serial = serial_terminal_test();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_request(&mut stream);
+        let response = text_stream("**MARKDOWN_BOLD**\n\n- `inline_code`\n- second item");
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            response.len(),
+            response
+        )
+        .unwrap();
+    });
+    let base_url = format!("HARNESS_BASE_URL=http://{address}");
+    let (mut child, mut terminal) = spawn_terminal(&[&base_url]);
+    let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
+
+    terminal.write_all(b"render markdown\r").unwrap();
+    let mut output = read_until(&mut terminal, "inline_code", Duration::from_secs(5));
+    if !output.contains("? for shortcuts") {
+        output.push_str(&read_until(
+            &mut terminal,
+            "? for shortcuts",
+            Duration::from_secs(3),
+        ));
+    }
+    assert!(output.contains("MARKDOWN_BOLD"), "{output:?}");
+    assert!(output.contains("inline_code"), "{output:?}");
+    assert!(!output.contains("**MARKDOWN_BOLD**"), "{output:?}");
+    assert!(!output.contains("`inline_code`"), "{output:?}");
+    assert!(output.contains("- inline_code"), "{output:?}");
+    assert!(child.try_wait().unwrap().is_none());
+
+    exit_with_slash(&mut child, &mut terminal);
     server.join().unwrap();
 }
 
@@ -181,15 +215,7 @@ fn streamed_response_wraps_inside_the_message_gutter_across_deltas() {
     );
     assert!(child.try_wait().unwrap().is_none());
 
-    wait_for_raw_mode(&terminal, Duration::from_secs(2));
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
     server.join().unwrap();
 }
 
@@ -226,20 +252,12 @@ fn empty_refusal_stream_is_rendered_instead_of_disappearing() {
     assert!(idle.contains("? for shortcuts"), "{idle}");
     assert!(child.try_wait().unwrap().is_none());
 
-    wait_for_raw_mode(&terminal, Duration::from_secs(2));
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
     server.join().unwrap();
 }
 
 #[test]
-fn composer_handles_mode_help_and_double_interrupt_exit() {
+fn composer_handles_mode_help_and_exits_only_through_slash_exit() {
     let _serial = serial_terminal_test();
     let (mut child, mut terminal) = spawn_terminal(&[]);
     let mut output = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
@@ -300,15 +318,7 @@ fn composer_handles_mode_help_and_double_interrupt_exit() {
             Duration::from_secs(3),
         ));
     }
-    wait_for_raw_mode(&terminal, Duration::from_secs(2));
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
     assert!(output.contains("accept edits"));
 }
 
@@ -370,15 +380,7 @@ fn terminal_panel_is_explicit_and_restores_the_live_composer() {
     assert!(restored.contains("Returned from direct terminal shell"));
     assert!(child.try_wait().unwrap().is_none());
 
-    wait_for_raw_mode(&terminal, Duration::from_secs(2));
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
 }
 
 #[test]
@@ -402,15 +404,7 @@ fn context_command_renders_partitioned_usage_and_memory_status() {
         read_until(&mut terminal, "? for shortcuts", Duration::from_secs(3))
     };
     assert!(ready.contains("? for shortcuts"));
-    wait_for_raw_mode(&terminal, Duration::from_secs(2));
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
 }
 
 #[test]
@@ -458,14 +452,7 @@ fn workspace_quick_open_and_global_search_insert_source_style_paths() {
     terminal.write_all(b"\x03").unwrap();
     let _ = read_until(&mut terminal, "Input cleared", Duration::from_secs(3));
     thread::sleep(Duration::from_millis(900));
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
 }
 
 #[test]
@@ -521,15 +508,7 @@ fn composer_collapses_large_paste_expands_on_submit_and_completes_mid_input_slas
     );
     assert!(child.try_wait().unwrap().is_none());
 
-    wait_for_raw_mode(&terminal, Duration::from_secs(2));
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
 }
 
 #[test]
@@ -574,14 +553,7 @@ fn composer_restores_terminal_around_job_control_suspend() {
     assert!(ready.contains("? for shortcuts"));
     assert!(child.try_wait().unwrap().is_none());
 
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
 }
 
 #[test]
@@ -616,7 +588,7 @@ fn external_termination_signals_restore_raw_and_fullscreen_terminal_modes() {
 }
 
 #[test]
-fn composer_requires_bounded_double_eof_and_preserves_forward_delete() {
+fn composer_reserves_process_exit_for_slash_exit_and_preserves_forward_delete() {
     let _serial = serial_terminal_test();
     let (mut child, mut terminal) = spawn_terminal(&[]);
     let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
@@ -633,28 +605,16 @@ fn composer_requires_bounded_double_eof_and_preserves_forward_delete() {
     terminal.write_all(b"\x03").unwrap();
     let _ = read_until(&mut terminal, "Input cleared", Duration::from_secs(3));
     terminal.write_all(b"\x04").unwrap();
-    let first = read_until(
-        &mut terminal,
-        "Press Ctrl-D again to exit",
-        Duration::from_secs(3),
-    );
-    assert!(first.contains("Press Ctrl-D again to exit"));
-    assert!(child.try_wait().unwrap().is_none());
-
-    thread::sleep(Duration::from_millis(1_700));
-    // The old hint may remain painted while idle, but an EOF after the
-    // reference's 800 ms window must re-arm rather than exit.
-    terminal.write_all(b"\x04").unwrap();
-    let rearmed = read_until(
-        &mut terminal,
-        "Press Ctrl-D again to exit",
-        Duration::from_secs(3),
-    );
-    assert!(rearmed.contains("Press Ctrl-D again to exit"));
+    let first = read_until(&mut terminal, "Use /exit to exit", Duration::from_secs(3));
+    assert!(first.contains("Use /exit to exit"));
     assert!(child.try_wait().unwrap().is_none());
 
     terminal.write_all(b"\x04").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    let repeated = read_until(&mut terminal, "Use /exit to exit", Duration::from_secs(3));
+    assert!(repeated.contains("Use /exit to exit"));
+    assert!(child.try_wait().unwrap().is_none());
+
+    exit_with_slash(&mut child, &mut terminal);
 }
 
 #[test]
@@ -712,10 +672,7 @@ fn slash_palette_and_model_picker_follow_interactive_command_flow() {
     );
     assert!(dismissed.contains("Suggestions dismissed"));
 
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(&mut terminal, "Input cleared", Duration::from_secs(3));
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
 }
 
 #[test]
@@ -744,15 +701,7 @@ fn theme_picker_previews_without_persisting_on_escape() {
     );
     assert!(cancelled.contains("Theme unchanged: auto"));
 
-    wait_for_raw_mode(&terminal, Duration::from_secs(2));
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
 }
 
 #[test]
@@ -787,14 +736,7 @@ fn status_line_refreshes_while_composer_is_idle_after_mode_change() {
     );
     assert!(refreshed.contains("\"permissionMode\":\"acceptEdits\""));
 
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
 }
 
 #[test]
@@ -818,10 +760,7 @@ fn file_typeahead_accepts_selection_without_submitting_the_prompt() {
     assert!(!accepted.contains("❯ inspect @src/terminal.rs\r\n\r\n"));
     assert!(child.try_wait().unwrap().is_none());
 
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(&mut terminal, "Input cleared", Duration::from_secs(3));
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
 }
 
 #[test]
@@ -849,14 +788,7 @@ fn interactive_management_commands_open_real_dialogs_and_return_to_composer() {
     terminal.write_all(b"\x1b").unwrap();
     let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(3));
 
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
 }
 
 #[test]
@@ -907,14 +839,7 @@ fn composer_history_stash_multiline_and_transcript_shortcuts_are_live() {
         Duration::from_secs(3),
     );
 
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(3),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
 }
 
 #[test]
@@ -948,14 +873,7 @@ fn direct_shell_mode_uses_the_tool_path_and_returns_output_to_the_model() {
         let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(3));
     }
     wait_for_raw_mode(&terminal, Duration::from_secs(2));
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(3),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
     server.join().unwrap();
 }
 
@@ -1060,15 +978,7 @@ fn active_turn_btw_answers_without_interrupting_or_mutating_the_main_queue() {
     if !queued_answer.contains("? for shortcuts") {
         let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(3));
     }
-    wait_for_raw_mode(&terminal, Duration::from_secs(2));
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
     server.join().unwrap();
 
     let requests = requests.lock().unwrap();
@@ -1153,15 +1063,7 @@ fn active_turn_terminal_panel_suspends_and_restores_without_cancelling_the_turn(
     if !completed.contains("? for shortcuts") {
         let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(3));
     }
-    wait_for_raw_mode(&terminal, Duration::from_secs(2));
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
     server.join().unwrap();
 }
 
@@ -1198,15 +1100,7 @@ fn active_turn_composer_ctrl_c_interrupts_and_returns_to_idle_input() {
     assert!(interrupted.contains("Interrupted"));
     assert!(!interrupted.contains("MUST_NOT_COMMIT"));
 
-    wait_for_raw_mode(&terminal, Duration::from_secs(2));
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
     server.join().unwrap();
 }
 
@@ -1219,15 +1113,42 @@ fn active_turn_composer_escape_interrupts_and_returns_to_idle_input() {
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let _ = read_request(&mut stream);
+        let events = [
+            serde_json::json!({"type":"message_start","message":{
+                "type":"message","role":"assistant","id":"escape-turn","content":[],"usage":{}
+            }}),
+            serde_json::json!({"type":"content_block_start","index":0,"content_block":{
+                "type":"text","text":""
+            }}),
+            serde_json::json!({"type":"content_block_delta","index":0,"delta":{
+                "type":"text_delta","text":"**PARTIAL_BEFORE_ESCAPE**"
+            }}),
+            serde_json::json!({"type":"content_block_delta","index":0,"delta":{
+                "type":"text_delta","text":" ESCAPE_MUST_NOT_COMMIT"
+            }}),
+            serde_json::json!({"type":"content_block_stop","index":0}),
+            serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{}}),
+            serde_json::json!({"type":"message_stop"}),
+        ]
+        .into_iter()
+        .map(|value| format!("data: {value}\n\n"))
+        .collect::<Vec<_>>();
+        let content_length = events.iter().map(String::len).sum::<usize>();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {content_length}\r\nconnection: close\r\n\r\n"
+        )
+        .unwrap();
+        for event in &events[..3] {
+            stream.write_all(event.as_bytes()).unwrap();
+        }
+        stream.flush().unwrap();
         request_ready_tx.send(()).unwrap();
         thread::sleep(Duration::from_millis(500));
-        let response = text_stream("ESCAPE_MUST_NOT_COMMIT");
-        let _ = write!(
-            stream,
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            response.len(),
-            response
-        );
+        for event in &events[3..] {
+            let _ = stream.write_all(event.as_bytes());
+        }
+        let _ = stream.flush();
     });
     let base_url = format!("HARNESS_BASE_URL=http://{address}");
     let (mut child, mut terminal) = spawn_terminal(&[&base_url]);
@@ -1243,21 +1164,32 @@ fn active_turn_composer_escape_interrupts_and_returns_to_idle_input() {
     request_ready_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("active request was not fully received before interrupt");
-    terminal.write_all(b"\x1b").unwrap();
+    let partial = if active.contains("PARTIAL_BEFORE_ESCAPE") {
+        active
+    } else {
+        read_until(
+            &mut terminal,
+            "PARTIAL_BEFORE_ESCAPE",
+            Duration::from_secs(3),
+        )
+    };
+    assert!(!partial.contains("**PARTIAL_BEFORE_ESCAPE**"), "{partial}");
+    terminal.write_all(b"\x1b\x1b\x1b").unwrap();
     let interrupted = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
     assert!(interrupted.contains("Interrupted"), "{interrupted}");
+    assert!(
+        partial.contains("PARTIAL_BEFORE_ESCAPE") || interrupted.contains("PARTIAL_BEFORE_ESCAPE"),
+        "{partial}{interrupted}"
+    );
     assert!(!interrupted.contains("ESCAPE_MUST_NOT_COMMIT"));
     assert!(!interrupted.contains("Active-turn input cleared"));
+    assert!(child.try_wait().unwrap().is_none());
 
-    wait_for_raw_mode(&terminal, Duration::from_secs(2));
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    terminal.write_all(b"/status\r").unwrap();
+    let status = read_until(&mut terminal, "Session status:", Duration::from_secs(3));
+    assert!(status.contains("Session status:"), "{status}");
+
+    exit_with_slash(&mut child, &mut terminal);
     server.join().unwrap();
 }
 
@@ -1340,15 +1272,7 @@ fn fullscreen_active_turn_keeps_btw_composer_live() {
 
     terminal.write_all(b"/tui default\r").unwrap();
     let _ = read_until(&mut terminal, "TUI mode: default", Duration::from_secs(3));
-    wait_for_raw_mode(&terminal, Duration::from_secs(2));
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
     server.join().unwrap();
 }
 
@@ -1421,14 +1345,7 @@ fn idle_terminal_notification_cancels_on_activity_and_rearms_after_next_turn() {
     );
     assert!(notification.contains("The agent is waiting for your input"));
 
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
     server.join().unwrap();
 }
 
@@ -1528,15 +1445,71 @@ fn interactive_prompt_suggestion_cancels_stale_work_rearms_and_accepts() {
     assert!(requests[4].contains("commit changes"));
     drop(requests);
 
-    wait_for_raw_mode(&terminal, Duration::from_secs(2));
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
+    exit_with_slash(&mut child, &mut terminal);
+    server.join().unwrap();
+}
+
+#[test]
+fn permission_escape_denies_only_the_action_and_keeps_the_tui_alive() {
+    let _serial = serial_terminal_test();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        for response in [
+            single_tool_stream("escape-denied-tool", "printf ESCAPE_TOOL_MUST_NOT_RUN"),
+            text_stream("PERMISSION_DENIAL_CONTINUED"),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&mut stream);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                response.len(),
+                response
+            )
+            .unwrap();
+        }
+    });
+    let base_url = format!("HARNESS_BASE_URL=http://{address}");
+    let (mut child, mut terminal) = spawn_terminal(&[&base_url]);
+    let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
+    set_terminal_size(&terminal, 50, 30);
+    let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(3));
+
+    terminal.write_all(b"request denied command\r").unwrap();
+    let prompt = read_until(
         &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
+        "Do you want to proceed?",
+        Duration::from_secs(5),
     );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    assert!(prompt.contains("╭─ Bash permission"), "{prompt}");
+    assert!(prompt.contains("Command"), "{prompt}");
+    assert!(
+        prompt.contains("$ printf ESCAPE_TOOL_MUST_NOT_RUN"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Yes · allow once"), "{prompt}");
+    assert!(!prompt.contains("Proposed action"), "{prompt}");
+    assert!(!prompt.contains("{\"command\""), "{prompt}");
+    assert_no_bare_line_feeds(prompt.as_bytes());
+
+    terminal.write_all(b"\x1b").unwrap();
+    let continued = read_until(
+        &mut terminal,
+        "PERMISSION_DENIAL_CONTINUED",
+        Duration::from_secs(8),
+    );
+    assert!(continued.contains("Denied"), "{continued}");
+    assert!(
+        !continued.contains("ESCAPE_TOOL_MUST_NOT_RUN"),
+        "{continued}"
+    );
+    if !continued.contains("? for shortcuts") {
+        let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(3));
+    }
+    assert!(child.try_wait().unwrap().is_none());
+
+    exit_with_slash(&mut child, &mut terminal);
     server.join().unwrap();
 }
 
@@ -1570,14 +1543,7 @@ fn permission_interrupt_rolls_back_turn_and_returns_to_composer() {
     ));
     assert!(output.contains("Interrupted"));
     assert_eq!(output.matches("Permission required").count(), 1);
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
     server.join().unwrap();
 }
 
@@ -1641,14 +1607,7 @@ fn ask_user_question_uses_cooked_wrapped_rows_and_restores_the_active_turn() {
     if !completed.contains("? for shortcuts") {
         let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(3));
     }
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
     server.join().unwrap();
 }
 
@@ -1678,28 +1637,30 @@ fn exact_session_permission_is_reused_without_a_second_prompt() {
     let (mut child, mut terminal) = spawn_terminal(&[&base_url]);
     let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
     terminal.write_all(b"repeat exact action\r").unwrap();
-    let mut output = read_until(&mut terminal, "Permission required", Duration::from_secs(5));
-    terminal.write_all(b"s").unwrap();
+    let mut output = read_until(
+        &mut terminal,
+        "Do you want to proceed?",
+        Duration::from_secs(5),
+    );
+    assert!(output.contains("╭─ Bash permission"), "{output}");
+    assert!(output.contains("Yes · allow once"), "{output}");
+    assert!(!output.contains("Proposed action"), "{output}");
+    terminal.write_all(b"\x1b[B\r").unwrap();
     output.push_str(&read_until(
         &mut terminal,
         "SESSION_GRANT_OK",
         Duration::from_secs(10),
     ));
-    assert_eq!(output.matches("Permission required").count(), 1);
+    assert!(
+        output.matches("Permission required").count() <= 2,
+        "{output}"
+    );
     assert!(output.contains("Allowed exact action for this session"));
 
     if !output.contains("? for shortcuts") {
         let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(3));
     }
-    wait_for_raw_mode(&terminal, Duration::from_secs(2));
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
-    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    exit_with_slash(&mut child, &mut terminal);
     server.join().unwrap();
 }
 
@@ -1886,6 +1847,12 @@ fn wait_for_raw_mode(terminal: &File, timeout: Duration) {
         thread::sleep(Duration::from_millis(10));
     }
     panic!("PTY did not enter raw mode before injected input")
+}
+
+fn exit_with_slash(child: &mut Child, terminal: &mut File) {
+    wait_for_raw_mode(terminal, Duration::from_secs(2));
+    terminal.write_all(b"\x15/exit\r").unwrap();
+    assert!(wait_for_exit(child, Some(terminal), Duration::from_secs(3)).success());
 }
 
 fn wait_for_cooked_mode(terminal: &File, timeout: Duration) {

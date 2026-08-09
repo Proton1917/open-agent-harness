@@ -1597,7 +1597,6 @@ async fn run(
                                 WorkspaceSearchSelection::Cancelled => {
                                     Ok(WorkspaceSearchOutcome::Cancelled)
                                 }
-                                WorkspaceSearchSelection::Exit => Ok(WorkspaceSearchOutcome::Exit),
                             }
                         };
                         let mut transcript_viewer = || view_transcript(&transcript_snapshot);
@@ -2013,7 +2012,6 @@ async fn run(
                         ModelPickerOutcome::Cancelled => {
                             println!("Kept model as {}", engine.model);
                         }
-                        ModelPickerOutcome::Exit => break,
                     }
                     continue;
                 }
@@ -2099,7 +2097,6 @@ async fn run(
                 }
                 CommandOutcome::ManagePermissions(argument) => {
                     if argument.trim().is_empty() && enhanced_terminal {
-                        let mut exit_requested = false;
                         loop {
                             let data = permission_dialog_data(
                                 &command_context.permissions,
@@ -2184,14 +2181,7 @@ async fn run(
                                     }
                                 }
                                 PermissionManagerAction::Cancelled => break,
-                                PermissionManagerAction::ExitRequested => {
-                                    exit_requested = true;
-                                    break;
-                                }
                             }
-                        }
-                        if exit_requested {
-                            break;
                         }
                         continue;
                     }
@@ -2497,7 +2487,6 @@ async fn run(
                         )? {
                             ModelPickerOutcome::Selected(value) => value,
                             ModelPickerOutcome::Cancelled => continue,
-                            ModelPickerOutcome::Exit => break,
                         }
                     } else if argument.trim().is_empty() {
                         println!(
@@ -2576,7 +2565,6 @@ async fn run(
                                 SettingsDialogAction::Cancel { .. } => {
                                     println!("UI settings unchanged.");
                                 }
-                                SettingsDialogAction::ExitRequested { .. } => break,
                             }
                             continue;
                         }
@@ -2664,7 +2652,6 @@ async fn run(
                             ModelPickerOutcome::Cancelled => {
                                 println!("Theme unchanged: {}.", theme_name(ui_settings.theme));
                             }
-                            ModelPickerOutcome::Exit => break,
                         }
                     } else {
                         match save_ui_setting(
@@ -2786,7 +2773,6 @@ async fn run(
                                 .await?;
                             }
                             TaskDialogAction::Cancelled => {}
-                            TaskDialogAction::ExitRequested => break,
                         }
                         continue;
                     }
@@ -2816,7 +2802,6 @@ async fn run(
                         let checkpoint = match select_rewind_checkpoint(&options)? {
                             ModelPickerOutcome::Selected(checkpoint) => checkpoint,
                             ModelPickerOutcome::Cancelled => continue,
-                            ModelPickerOutcome::Exit => break,
                         };
                         let can_restore_code = checkpoint.parse::<Uuid>().is_ok();
                         let mut actions = Vec::new();
@@ -2866,7 +2851,6 @@ async fn run(
                                 _ => unreachable!("fixed rewind action"),
                             },
                             ModelPickerOutcome::Cancelled => continue,
-                            ModelPickerOutcome::Exit => break,
                         }
                     } else {
                         argument
@@ -3018,7 +3002,6 @@ async fn run(
                         )? {
                             ModelPickerOutcome::Selected(id) => id.parse::<Uuid>()?,
                             ModelPickerOutcome::Cancelled => continue,
-                            ModelPickerOutcome::Exit => break,
                         }
                     } else {
                         let sessions = candidates
@@ -3120,7 +3103,6 @@ async fn run(
                         match interactive_mcp_action(control).await? {
                             ModelPickerOutcome::Selected(action) => action,
                             ModelPickerOutcome::Cancelled => continue,
-                            ModelPickerOutcome::Exit => break,
                         }
                     } else {
                         argument
@@ -4837,7 +4819,7 @@ async fn handle_control_slash_command(
     let argument = input[split..].trim();
     let handled = |value| Ok(ControlSlashOutcome::Handled(value));
     match command {
-        "/exit" | "/quit" => Ok(ControlSlashOutcome::Exit(json!({"exiting":true}))),
+        "/exit" => Ok(ControlSlashOutcome::Exit(json!({"exiting":true}))),
         "/clear" => {
             engine.clear();
             metadata.store.clear_history()?;
@@ -8429,7 +8411,6 @@ async fn interactive_mcp_action(control: &dyn McpControl) -> Result<ModelPickerO
     )? {
         ModelPickerOutcome::Selected(server) => server,
         ModelPickerOutcome::Cancelled => return Ok(ModelPickerOutcome::Cancelled),
-        ModelPickerOutcome::Exit => return Ok(ModelPickerOutcome::Exit),
     };
     let status = statuses
         .iter()
@@ -8475,7 +8456,6 @@ async fn interactive_mcp_action(control: &dyn McpControl) -> Result<ModelPickerO
             Ok(ModelPickerOutcome::Selected(format!("{action} {server}")))
         }
         ModelPickerOutcome::Cancelled => Ok(ModelPickerOutcome::Cancelled),
-        ModelPickerOutcome::Exit => Ok(ModelPickerOutcome::Exit),
     }
 }
 
@@ -8501,7 +8481,7 @@ async fn print_mcp_tools(control: &dyn McpControl, server: &str, interactive: bo
             "Type to search. Enter shows the validated input schema.",
         )? {
             ModelPickerOutcome::Selected(tool) => tool,
-            ModelPickerOutcome::Cancelled | ModelPickerOutcome::Exit => return Ok(()),
+            ModelPickerOutcome::Cancelled => return Ok(()),
         };
         let tool = tools
             .iter()
@@ -9250,7 +9230,7 @@ fn available_command_suggestions(
             "Diagnose terminal, settings, sandbox, and MCP health",
             None,
         ),
-        ("exit", &["quit"][..], "Exit the session", None),
+        ("exit", &[][..], "Exit the session", None),
         (
             "export",
             &[][..],

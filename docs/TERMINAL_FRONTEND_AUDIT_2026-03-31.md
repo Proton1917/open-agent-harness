@@ -51,8 +51,11 @@ The frontend comparison is grounded principally in these source files:
 
 - Grapheme-safe multiline editing, visual-line movement, undo, kill/yank,
   private scoped history, reverse search, stash/restore, external-editor
-  handoff, Vim modes, bounded viewport rendering, resize recovery, and the
-  source-aligned 800 ms double-interrupt exit window.
+  handoff, Vim modes, bounded viewport rendering, and resize recovery. Escape
+  is contextual: it interrupts only an active turn, rejects only a pending
+  permission, or dismisses local idle state. This harness deliberately narrows
+  process exit to `/exit`; idle Ctrl-C/Ctrl-D and dialog cancellation return to
+  the composer.
 - `/` immediately opens the bounded live command catalog. Built-ins, trusted
   custom commands, user-invocable Skills, workflows, plugin commands, and
   connected MCP prompts use deterministic conflicts and aliases. Selection,

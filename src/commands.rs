@@ -19,7 +19,6 @@ const MAX_COMMAND_ARGUMENT_BYTES: usize = 32 * 1024;
 const MAX_RENDERED_COMMAND_BYTES: usize = 192 * 1024;
 const RESERVED_COMMANDS: &[&str] = &[
     "exit",
-    "quit",
     "clear",
     "reset",
     "new",
@@ -304,7 +303,7 @@ pub fn handle(input: &str, engine: &mut QueryEngine) -> CommandOutcome {
     let command = &input[..split];
     let argument = input[split..].trim();
     match command {
-        "/exit" | "/quit" => CommandOutcome::Exit,
+        "/exit" => CommandOutcome::Exit,
         "/clear" | "/reset" | "/new" => CommandOutcome::Clear(argument.to_owned()),
         "/model" if argument.is_empty() => CommandOutcome::SelectModel,
         "/model" if MODEL_INFO_ARGS.contains(&argument) => {

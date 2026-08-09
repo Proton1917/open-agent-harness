@@ -18,7 +18,6 @@ const MAX_INPUT_CHARS: usize = 512;
 const MAX_CHOICE_OPTIONS: usize = 128;
 const MAX_FRAME_LINES: usize = 256;
 const MAX_TERMINAL_COLUMNS: u16 = 1_000;
-const EXIT_WINDOW_MILLIS: u64 = 800;
 
 /// Input understood by every dialog state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,24 +80,7 @@ impl DialogInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialogUpdate<A> {
     Continue,
-    /// The first Ctrl-C/Ctrl-D arms an exit for 800 ms.
-    ExitHint(ExitKey),
     Action(A),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExitKey {
-    CtrlC,
-    CtrlD,
-}
-
-impl ExitKey {
-    pub fn hint(self) -> &'static str {
-        match self {
-            Self::CtrlC => "Press Ctrl-C again to exit",
-            Self::CtrlD => "Press Ctrl-D again to exit",
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,48 +185,6 @@ impl AlternateScreenRenderer {
     pub fn is_active(&self) -> bool {
         self.active
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ArmedExit {
-    key: ExitKey,
-    at_millis: u64,
-}
-
-#[derive(Debug, Clone, Default)]
-struct ExitArmer {
-    armed: Option<ArmedExit>,
-}
-
-impl ExitArmer {
-    fn feed(&mut self, input: DialogInput, now_millis: u64) -> ExitFeed {
-        let key = match input {
-            DialogInput::CtrlC => ExitKey::CtrlC,
-            DialogInput::CtrlD => ExitKey::CtrlD,
-            _ => {
-                self.armed = None;
-                return ExitFeed::Ordinary;
-            }
-        };
-        if self.armed.is_some_and(|armed| {
-            armed.key == key && now_millis.saturating_sub(armed.at_millis) < EXIT_WINDOW_MILLIS
-        }) {
-            self.armed = None;
-            ExitFeed::Exit
-        } else {
-            self.armed = Some(ArmedExit {
-                key,
-                at_millis: now_millis,
-            });
-            ExitFeed::Hint(key)
-        }
-    }
-}
-
-enum ExitFeed {
-    Ordinary,
-    Hint(ExitKey),
-    Exit,
 }
 
 // ---- Permission manager -------------------------------------------------
@@ -370,7 +310,6 @@ pub enum PermissionManagerAction {
         id: String,
     },
     Cancelled,
-    ExitRequested,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,7 +328,6 @@ pub struct PermissionManagerDialog {
     mode: PermissionMode,
     query: String,
     input: String,
-    exit: ExitArmer,
 }
 
 impl PermissionManagerDialog {
@@ -407,7 +345,6 @@ impl PermissionManagerDialog {
             mode: PermissionMode::Browse,
             query: String::new(),
             input: String::new(),
-            exit: ExitArmer::default(),
         }
     }
 
@@ -430,12 +367,10 @@ impl PermissionManagerDialog {
     pub fn handle_at(
         &mut self,
         input: DialogInput,
-        now_millis: u64,
+        _now_millis: u64,
     ) -> DialogUpdate<PermissionManagerAction> {
-        match self.exit.feed(input, now_millis) {
-            ExitFeed::Hint(key) => return DialogUpdate::ExitHint(key),
-            ExitFeed::Exit => return DialogUpdate::Action(PermissionManagerAction::ExitRequested),
-            ExitFeed::Ordinary => {}
+        if matches!(input, DialogInput::CtrlC | DialogInput::CtrlD) {
+            return DialogUpdate::Action(PermissionManagerAction::Cancelled);
         }
         match self.mode {
             PermissionMode::Search => self.handle_search(input),
@@ -730,7 +665,6 @@ pub enum TaskDialogAction {
     Foreground { id: String },
     ShowOutput { id: String },
     Cancelled,
-    ExitRequested,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -744,7 +678,6 @@ pub struct TaskDialog {
     items: Vec<TaskDialogItem>,
     selected: usize,
     view: TaskView,
-    exit: ExitArmer,
 }
 
 impl TaskDialog {
@@ -764,7 +697,6 @@ impl TaskDialog {
             items,
             selected: 0,
             view,
-            exit: ExitArmer::default(),
         }
     }
 
@@ -783,12 +715,10 @@ impl TaskDialog {
     pub fn handle_at(
         &mut self,
         input: DialogInput,
-        now_millis: u64,
+        _now_millis: u64,
     ) -> DialogUpdate<TaskDialogAction> {
-        match self.exit.feed(input, now_millis) {
-            ExitFeed::Hint(key) => return DialogUpdate::ExitHint(key),
-            ExitFeed::Exit => return DialogUpdate::Action(TaskDialogAction::ExitRequested),
-            ExitFeed::Ordinary => {}
+        if matches!(input, DialogInput::CtrlC | DialogInput::CtrlD) {
+            return DialogUpdate::Action(TaskDialogAction::Cancelled);
         }
         match input {
             DialogInput::Escape => return DialogUpdate::Action(TaskDialogAction::Cancelled),
@@ -997,9 +927,6 @@ pub enum SettingsDialogAction {
     Cancel {
         snapshot: SettingsSnapshot,
     },
-    ExitRequested {
-        snapshot: SettingsSnapshot,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1017,7 +944,6 @@ pub struct SettingsDialog {
     choice_selected: usize,
     mode: SettingsMode,
     query: String,
-    exit: ExitArmer,
 }
 
 impl SettingsDialog {
@@ -1030,7 +956,6 @@ impl SettingsDialog {
             choice_selected: 0,
             mode: SettingsMode::Browse,
             query: String::new(),
-            exit: ExitArmer::default(),
         }
     }
 
@@ -1053,16 +978,12 @@ impl SettingsDialog {
     pub fn handle_at(
         &mut self,
         input: DialogInput,
-        now_millis: u64,
+        _now_millis: u64,
     ) -> DialogUpdate<SettingsDialogAction> {
-        match self.exit.feed(input, now_millis) {
-            ExitFeed::Hint(key) => return DialogUpdate::ExitHint(key),
-            ExitFeed::Exit => {
-                return DialogUpdate::Action(SettingsDialogAction::ExitRequested {
-                    snapshot: self.original.clone(),
-                });
-            }
-            ExitFeed::Ordinary => {}
+        if matches!(input, DialogInput::CtrlC | DialogInput::CtrlD) {
+            return DialogUpdate::Action(SettingsDialogAction::Cancel {
+                snapshot: self.original.clone(),
+            });
         }
         match self.mode {
             SettingsMode::Search => self.handle_search(input),
@@ -1576,36 +1497,24 @@ mod tests {
     }
 
     #[test]
-    fn every_dialog_uses_same_bounded_double_interrupt_window() {
+    fn control_interrupts_cancel_dialogs_without_exiting_the_tui() {
         let mut permission = PermissionManagerDialog::new(PermissionDialogData::default());
         assert_eq!(
             permission.handle_at(DialogInput::CtrlC, 100),
-            DialogUpdate::ExitHint(ExitKey::CtrlC)
-        );
-        assert_eq!(
-            permission.handle_at(DialogInput::CtrlC, 899),
-            DialogUpdate::Action(PermissionManagerAction::ExitRequested)
+            DialogUpdate::Action(PermissionManagerAction::Cancelled)
         );
 
         let mut tasks = TaskDialog::new(Vec::new());
         assert_eq!(
             tasks.handle_at(DialogInput::CtrlD, 100),
-            DialogUpdate::ExitHint(ExitKey::CtrlD)
-        );
-        assert_eq!(
-            tasks.handle_at(DialogInput::CtrlD, 900),
-            DialogUpdate::ExitHint(ExitKey::CtrlD)
+            DialogUpdate::Action(TaskDialogAction::Cancelled)
         );
 
         let snapshot = settings();
         let mut settings = SettingsDialog::new(snapshot.clone());
         assert_eq!(
             settings.handle_at(DialogInput::CtrlD, 100),
-            DialogUpdate::ExitHint(ExitKey::CtrlD)
-        );
-        assert_eq!(
-            settings.handle_at(DialogInput::CtrlD, 899),
-            DialogUpdate::Action(SettingsDialogAction::ExitRequested { snapshot })
+            DialogUpdate::Action(SettingsDialogAction::Cancel { snapshot })
         );
     }
 

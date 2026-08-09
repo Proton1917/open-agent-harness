@@ -505,10 +505,125 @@ impl DocumentBuilder {
     }
 
     fn finish(mut self) -> RenderedMarkdown {
+        let columns = self.options.columns;
         self.finish_line(false);
         self.output.trim_trailing_blank_lines();
-        self.output
+        wrap_rendered_document(self.output, columns)
     }
+}
+
+fn wrap_rendered_document(document: RenderedMarkdown, columns: usize) -> RenderedMarkdown {
+    let mut wrapped = RenderedMarkdown::default();
+    for line in document.lines {
+        wrapped
+            .lines
+            .extend(wrap_rendered_terminal_line(&line, columns));
+    }
+    wrapped
+}
+
+fn wrap_rendered_terminal_line(line: &RenderedLine, columns: usize) -> Vec<RenderedLine> {
+    let columns = columns.max(1);
+    if display_width(&line.plain) <= columns || line.plain.is_empty() {
+        return vec![line.clone()];
+    }
+    let continuation = terminal_continuation_prefix(&line.plain, columns);
+    let continuation_width = display_width(&continuation);
+    let mut output = Vec::new();
+    let mut source_start = 0usize;
+    let mut source_end = 0usize;
+    let mut row_width = 0usize;
+    for (index, grapheme) in line.plain.grapheme_indices(true) {
+        let available = if output.is_empty() {
+            columns
+        } else {
+            columns.saturating_sub(continuation_width).max(1)
+        };
+        let grapheme_width = display_width(grapheme).max(1);
+        if source_end > source_start && row_width.saturating_add(grapheme_width) > available {
+            output.push(rendered_line_fragment(
+                line,
+                source_start..source_end,
+                if output.is_empty() { "" } else { &continuation },
+            ));
+            source_start = index;
+            row_width = 0;
+        }
+        source_end = index + grapheme.len();
+        row_width = row_width.saturating_add(grapheme_width);
+    }
+    if source_end > source_start {
+        output.push(rendered_line_fragment(
+            line,
+            source_start..source_end,
+            if output.is_empty() { "" } else { &continuation },
+        ));
+    }
+    output
+}
+
+fn rendered_line_fragment(
+    source: &RenderedLine,
+    source_range: Range<usize>,
+    prefix: &str,
+) -> RenderedLine {
+    let mut fragment = RenderedLine {
+        plain: prefix.to_owned(),
+        ..RenderedLine::default()
+    };
+    if prefix.contains('│') {
+        push_style(&mut fragment.styles, 0..prefix.len(), TextStyle::Quote);
+    }
+    let target_start = fragment.plain.len();
+    fragment.plain.push_str(&source.plain[source_range.clone()]);
+    copy_intersecting_spans(source, source_range, &mut fragment, target_start);
+    fragment
+}
+
+fn terminal_continuation_prefix(line: &str, columns: usize) -> String {
+    let leading_bytes = line
+        .char_indices()
+        .find(|(_, character)| !character.is_whitespace())
+        .map_or(line.len(), |(index, _)| index);
+    let leading = &line[..leading_bytes];
+    let rest = &line[leading_bytes..];
+    let quote_bytes = rest
+        .strip_prefix("│ ")
+        .map(|_| "│ ".len())
+        .unwrap_or_default();
+    if quote_bytes > 0 {
+        return visible_prefix(&line[..leading_bytes + quote_bytes], columns);
+    }
+    let marker_width = if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ ")
+    {
+        2
+    } else {
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        usize::from(
+            digits > 0
+                && rest
+                    .get(digits..)
+                    .is_some_and(|suffix| suffix.starts_with(". ")),
+        ) * (digits + 2)
+    };
+    let width = display_width(leading)
+        .saturating_add(marker_width)
+        .min(columns.saturating_sub(1));
+    " ".repeat(width)
+}
+
+fn visible_prefix(value: &str, columns: usize) -> String {
+    let mut output = String::new();
+    let mut width = 0usize;
+    for grapheme in value.graphemes(true) {
+        let grapheme_width = display_width(grapheme).max(1);
+        if width.saturating_add(grapheme_width) >= columns {
+            break;
+        }
+        output.push_str(grapheme);
+        width = width.saturating_add(grapheme_width);
+    }
+    output
 }
 
 fn pop_last_style(styles: &mut Vec<TextStyle>, target: TextStyle) {
@@ -1694,5 +1809,45 @@ mod tests {
         let before = stream.frame();
         stream.set_columns(24);
         assert_eq!(stream.frame(), before);
+    }
+
+    #[test]
+    fn ordinary_markdown_wraps_unicode_and_preserves_list_styles() {
+        let rendered = render_markdown(
+            "- **这是一个很长的列表项目** with `inline-code` and-unbroken-tail",
+            options(20),
+        );
+        assert!(rendered.lines.len() >= 3, "{rendered:?}");
+        assert!(
+            rendered
+                .lines
+                .iter()
+                .all(|line| display_width(&line.plain) <= 20),
+            "{rendered:?}"
+        );
+        assert!(rendered.lines[0].plain.starts_with("- "));
+        assert!(
+            rendered
+                .lines
+                .iter()
+                .skip(1)
+                .all(|line| line.plain.starts_with("  "))
+        );
+        assert!(
+            rendered
+                .lines
+                .iter()
+                .flat_map(|line| &line.styles)
+                .any(|span| { matches!(span.style, TextStyle::Bold) && !span.range.is_empty() })
+        );
+        assert!(
+            rendered
+                .lines
+                .iter()
+                .flat_map(|line| &line.styles)
+                .any(|span| {
+                    matches!(span.style, TextStyle::InlineCode) && !span.range.is_empty()
+                })
+        );
     }
 }

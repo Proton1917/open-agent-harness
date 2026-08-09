@@ -58,7 +58,6 @@ use crate::{
     },
 };
 
-const EXIT_WINDOW: Duration = Duration::from_millis(800);
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_VISIBLE_INPUT_LINES: usize = 10;
 const PASTE_COLLAPSE_THRESHOLD: usize = 800;
@@ -103,49 +102,6 @@ fn spinner_frames() -> &'static [&'static str] {
 fn message_gutter(glyph: &str) -> String {
     let padding = MESSAGE_GUTTER_WIDTH.saturating_sub(UnicodeWidthStr::width(glyph));
     format!("{glyph}{}", " ".repeat(padding))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExitKey {
-    CtrlC,
-    CtrlD,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ExitPending {
-    key: ExitKey,
-    armed_at: Instant,
-}
-
-impl ExitPending {
-    fn new(key: ExitKey, now: Instant) -> Self {
-        Self { key, armed_at: now }
-    }
-
-    fn remaining(self, now: Instant) -> Option<Duration> {
-        EXIT_WINDOW
-            .checked_sub(now.saturating_duration_since(self.armed_at))
-            .filter(|remaining| !remaining.is_zero())
-    }
-
-    fn active_for(self, key: ExitKey, now: Instant) -> bool {
-        self.key == key && self.remaining(now).is_some()
-    }
-
-    fn hint(self) -> &'static str {
-        match self.key {
-            ExitKey::CtrlC => "Press Ctrl-C again to exit",
-            ExitKey::CtrlD => "Press Ctrl-D again to exit",
-        }
-    }
-}
-
-fn arm_or_confirm_exit(pending: &mut Option<ExitPending>, key: ExitKey, now: Instant) -> bool {
-    if pending.is_some_and(|armed| armed.active_for(key, now)) {
-        return true;
-    }
-    *pending = Some(ExitPending::new(key, now));
-    false
 }
 
 fn active_tools_label(active: &HashMap<String, ActiveToolDisplay>) -> String {
@@ -195,16 +151,12 @@ struct OutputState {
     markdown_committed_lines: usize,
     markdown_preview_rows: usize,
     final_markdown: Option<RenderedMarkdown>,
-    inline_streamed_raw: bool,
-    inline_stream_at_line_start: bool,
-    inline_stream_column: usize,
     syntax_highlighting: bool,
     trusted_roots: Vec<PathBuf>,
     prompt_color: Option<String>,
     active_tools: HashMap<String, ActiveToolDisplay>,
     active_turn_input: Option<ActiveTurnInputFrame>,
     active_turn_input_inline_drawn: bool,
-    active_turn_input_anchor_column: u16,
     active_turn_input_modal_depth: usize,
     last_fullscreen_frame: Option<Vec<u8>>,
 }
@@ -251,16 +203,12 @@ impl Default for OutputState {
             markdown_committed_lines: 0,
             markdown_preview_rows: 0,
             final_markdown: None,
-            inline_streamed_raw: false,
-            inline_stream_at_line_start: true,
-            inline_stream_column: 0,
             syntax_highlighting: true,
             trusted_roots: Vec::new(),
             prompt_color: None,
             active_tools: HashMap::new(),
             active_turn_input: None,
             active_turn_input_inline_drawn: false,
-            active_turn_input_anchor_column: 0,
             active_turn_input_modal_depth: 0,
             last_fullscreen_frame: None,
         }
@@ -936,9 +884,6 @@ impl ConversationUi {
                 state.last_turn_duration = None;
                 state.response_chars = 0;
                 state.pending_stream_chars = 0;
-                state.inline_streamed_raw = false;
-                state.inline_stream_at_line_start = true;
-                state.inline_stream_column = 0;
             }
             QueryEvent::AssistantMessage { display_text, .. } => {
                 let display_chars = display_text.chars().count();
@@ -1029,17 +974,15 @@ impl ConversationUi {
                 let rendered = state.final_markdown.take().unwrap_or_default();
                 let preview_anchor =
                     clear_assistant_markdown_preview(&mut out, &mut state).unwrap_or(false);
-                if !state.inline_streamed_raw {
-                    let start = state.markdown_committed_lines.min(rendered.lines.len());
-                    if start < rendered.lines.len() {
-                        let _ = write_assistant_markdown_lines_at(
-                            &mut out,
-                            self.color,
-                            &mut state.assistant_open,
-                            &rendered.lines[start..],
-                            preview_anchor,
-                        );
-                    }
+                let start = state.markdown_committed_lines.min(rendered.lines.len());
+                if start < rendered.lines.len() {
+                    let _ = write_assistant_markdown_lines_at(
+                        &mut out,
+                        self.color,
+                        &mut state.assistant_open,
+                        &rendered.lines[start..],
+                        preview_anchor,
+                    );
                 }
                 state.markdown_committed_lines = rendered.lines.len();
             }
@@ -1140,6 +1083,7 @@ impl ConversationUi {
             }
             QueryEvent::TurnInterrupted => {
                 clear_status(&mut out, &mut state);
+                let _ = finish_interrupted_markdown(&mut out, self.color, &mut state);
                 close_assistant(&mut out, &mut state);
                 let _ = muted_line(
                     &mut out,
@@ -1150,6 +1094,7 @@ impl ConversationUi {
             }
             QueryEvent::TurnFailed { message } => {
                 clear_status(&mut out, &mut state);
+                let _ = finish_interrupted_markdown(&mut out, self.color, &mut state);
                 close_assistant(&mut out, &mut state);
                 if self.color {
                     let _ = queue!(out, SetForegroundColor(Color::Red));
@@ -1240,8 +1185,8 @@ impl ConversationUi {
         let delta_chars = delta.chars().count();
         state.response_chars = state.response_chars.saturating_add(delta_chars);
         state.pending_stream_chars = state.pending_stream_chars.saturating_add(delta_chars);
-        let inline_delta = sanitize_multiline(delta);
-        append_bounded_fullscreen_stream(&mut state, delta);
+        refresh_markdown_stream_columns(&mut state);
+        let frame = append_bounded_fullscreen_stream(&mut state, delta);
         if state.fullscreen_guard.is_some() {
             let _ = render_fullscreen_locked(&mut state, None);
             return;
@@ -1250,22 +1195,41 @@ impl ConversationUi {
         let mut out = io::stdout().lock();
         let _ = suspend_inline_active_turn_input(&mut out, &mut state);
         clear_status(&mut out, &mut state);
-        let _ = clear_assistant_markdown_preview(&mut out, &mut state);
-        let mut at_line_start = state.inline_stream_at_line_start;
-        let mut column = state.inline_stream_column;
-        let _ = write_assistant_stream_delta(
-            &mut out,
-            &mut state.assistant_open,
-            &mut at_line_start,
-            &mut column,
-            conversation_content_columns(
-                terminal::size().map_or(80, |(columns, _)| usize::from(columns)),
-            ),
-            &inline_delta,
-        );
-        state.inline_stream_at_line_start = at_line_start;
-        state.inline_stream_column = column;
-        state.inline_streamed_raw |= !inline_delta.is_empty();
+        let mut preview_anchor =
+            clear_assistant_markdown_preview(&mut out, &mut state).unwrap_or(false);
+        let start = state.markdown_committed_lines.min(frame.stable.lines.len());
+        if start < frame.stable.lines.len() {
+            let _ = write_assistant_markdown_lines_at(
+                &mut out,
+                self.color,
+                &mut state.assistant_open,
+                &frame.stable.lines[start..],
+                preview_anchor,
+            );
+            state.markdown_committed_lines = frame.stable.lines.len();
+            preview_anchor = false;
+        }
+        if !frame.unstable.lines.is_empty() {
+            let (columns, rows) = terminal::size()
+                .map(|(columns, rows)| (usize::from(columns), usize::from(rows)))
+                .unwrap_or((80, 24));
+            let bounded_preview = bounded_markdown_preview(
+                &frame.unstable.lines,
+                columns,
+                rows.saturating_sub(4).max(1),
+            );
+            let preview_lines = bounded_preview
+                .as_deref()
+                .unwrap_or(frame.unstable.lines.as_slice());
+            let _ = write_assistant_markdown_lines_at(
+                &mut out,
+                self.color,
+                &mut state.assistant_open,
+                preview_lines,
+                preview_anchor,
+            );
+            state.markdown_preview_rows = rendered_markdown_rows(preview_lines, columns);
+        }
         let _ = resume_inline_active_turn_input(&mut out, &mut state);
         let _ = out.flush();
     }
@@ -1461,7 +1425,7 @@ fn suspend_inline_active_turn_input(
             cursor::MoveToColumn(0),
             Clear(ClearType::FromCursorDown),
             cursor::MoveUp(1),
-            cursor::MoveToColumn(state.active_turn_input_anchor_column)
+            cursor::MoveToColumn(0)
         )?;
         state.active_turn_input_inline_drawn = false;
     }
@@ -1478,23 +1442,9 @@ fn resume_inline_active_turn_input(
     {
         return Ok(());
     }
-    state.active_turn_input_anchor_column = inline_output_column(state);
     queue!(out, Print(RAW_LINE_END))?;
     state.active_turn_input_inline_drawn = true;
     draw_inline_active_turn_input(out, state)
-}
-
-fn inline_output_column(state: &OutputState) -> u16 {
-    if !state.assistant_open || !state.inline_streamed_raw || state.inline_stream_at_line_start {
-        return 0;
-    }
-    let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns).max(1));
-    u16::try_from(
-        MESSAGE_GUTTER_WIDTH
-            .saturating_add(state.inline_stream_column)
-            .min(columns.saturating_sub(1)),
-    )
-    .unwrap_or(u16::MAX)
 }
 
 fn suspend_active_turn_input_for_modal(state: &mut OutputState) {
@@ -1556,9 +1506,6 @@ fn reset_markdown_stream(state: &mut OutputState) {
     state.markdown_committed_lines = 0;
     state.markdown_preview_rows = 0;
     state.final_markdown = None;
-    state.inline_streamed_raw = false;
-    state.inline_stream_at_line_start = true;
-    state.inline_stream_column = 0;
 }
 
 fn append_bounded_fullscreen_stream(
@@ -3308,6 +3255,8 @@ fn ranked_command_matches<'a>(
                 Some((2, name.len()))
             } else if aliases.iter().any(|alias| alias.starts_with(&query)) {
                 Some((3, name.len()))
+            } else if name == "exit" {
+                None
             } else if name
                 .split([':', '_', '-'])
                 .any(|part| part.starts_with(&query))
@@ -3382,7 +3331,6 @@ pub enum PermissionChoice {
 pub enum ModelPickerOutcome {
     Selected(String),
     Cancelled,
-    Exit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3391,7 +3339,6 @@ pub enum WorkspaceSearchSelection {
     Mention(WorkspaceSearchItem),
     InsertPath(WorkspaceSearchItem),
     Cancelled,
-    Exit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3399,7 +3346,6 @@ pub enum WorkspaceSearchOutcome {
     Inserted(String),
     Opened(String),
     Cancelled,
-    Exit,
 }
 
 struct WorkspaceSearchDialogState {
@@ -3535,8 +3481,6 @@ pub fn select_workspace_search(
         let _ = provider.poll_global();
     }
     state.refresh_preview(provider);
-    let mut exit_pending = None;
-
     loop {
         if kind == WorkspaceSearchKind::GlobalSearch {
             if let Some(update) = provider.poll_global() {
@@ -3554,12 +3498,6 @@ pub fn select_workspace_search(
                 }
                 state.refresh_preview(provider);
             }
-        }
-        if exit_pending
-            .is_some_and(|pending: ExitPending| pending.remaining(Instant::now()).is_none())
-        {
-            exit_pending = None;
-            state.hint.clear();
         }
         let (width, height) = screen.renderer.size();
         state.fit_terminal(width, height);
@@ -3593,20 +3531,14 @@ pub fn select_workspace_search(
                         modifiers,
                         ..
                     } if modifiers.contains(KeyModifiers::CONTROL) => {
-                        if arm_or_confirm_exit(&mut exit_pending, ExitKey::CtrlC, Instant::now()) {
-                            return Ok(WorkspaceSearchSelection::Exit);
-                        }
-                        state.hint = exit_pending.expect("exit was armed").hint().to_owned();
+                        return Ok(WorkspaceSearchSelection::Cancelled);
                     }
                     KeyEvent {
                         code: KeyCode::Char('d'),
                         modifiers,
                         ..
                     } if modifiers.contains(KeyModifiers::CONTROL) => {
-                        if arm_or_confirm_exit(&mut exit_pending, ExitKey::CtrlD, Instant::now()) {
-                            return Ok(WorkspaceSearchSelection::Exit);
-                        }
-                        state.hint = exit_pending.expect("exit was armed").hint().to_owned();
+                        return Ok(WorkspaceSearchSelection::Cancelled);
                     }
                     KeyEvent {
                         code: KeyCode::Up, ..
@@ -4084,16 +4016,10 @@ fn run_terminal_dialog<D: TerminalDialog>(mut dialog: D) -> Result<D::Action> {
     let _fullscreen = ActiveFullscreenSuspendGuard::acquire()?;
     let mut screen = DialogScreenGuard::enter()?;
     let started = Instant::now();
-    let mut exit_hint = None;
 
     loop {
         let (width, height) = screen.renderer.size();
-        let mut frame = dialog.render_dialog(width, height);
-        if let Some(hint) = exit_hint.take() {
-            let mut lines = frame.lines().to_vec();
-            lines.push(hint);
-            frame = crate::terminal_dialogs::DialogFrame::new(lines, frame.cursor(), width, height);
-        }
+        let frame = dialog.render_dialog(width, height);
         screen.renderer.draw(&mut io::stdout(), &frame)?;
         match event::read()? {
             Event::Resize(width, height) => screen.renderer.resize(width, height),
@@ -4104,7 +4030,6 @@ fn run_terminal_dialog<D: TerminalDialog>(mut dialog: D) -> Result<D::Action> {
                 let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 match dialog.handle_dialog(input, millis) {
                     DialogUpdate::Continue => {}
-                    DialogUpdate::ExitHint(key) => exit_hint = Some(key.hint().to_owned()),
                     DialogUpdate::Action(action) => return Ok(action),
                 }
             }
@@ -4176,7 +4101,6 @@ fn select_option_internal(
     let mut visible_options = options.to_vec();
     let mut state = ModelPickerState::new(&visible_options, current);
     let mut rendered = RenderedPicker::default();
-    let mut exit_pending: Option<(KeyCode, Instant)> = None;
     let mut query = String::new();
     let mut text = PickerText {
         title,
@@ -4188,27 +4112,11 @@ fn select_option_internal(
 
     loop {
         state.fit_terminal();
-        let exit_hint = exit_pending.as_ref().and_then(|(code, armed)| {
-            (armed.elapsed() <= EXIT_WINDOW).then_some(match code {
-                KeyCode::Char('d') => "Press Ctrl-D again to exit",
-                _ => "Press Ctrl-C again to exit",
-            })
-        });
-        if exit_hint.is_none() {
-            exit_pending = None;
-        }
         let draw_text = PickerText {
             query: searchable.then_some(query.as_str()),
             ..text
         };
-        rendered.redraw(
-            &mut out,
-            &visible_options,
-            current,
-            &state,
-            exit_hint,
-            draw_text,
-        )?;
+        rendered.redraw(&mut out, &visible_options, current, &state, None, draw_text)?;
         match event::read()? {
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 let exit_key = match key {
@@ -4225,16 +4133,10 @@ fn select_option_internal(
                     _ => None,
                 };
                 if let Some(code) = exit_key {
-                    if exit_pending.as_ref().is_some_and(|(pending, armed)| {
-                        *pending == code && armed.elapsed() <= EXIT_WINDOW
-                    }) {
-                        rendered.erase(&mut out)?;
-                        return Ok((ModelPickerOutcome::Exit, text.syntax_highlighting));
-                    }
-                    exit_pending = Some((code, Instant::now()));
-                    continue;
+                    let _ = code;
+                    rendered.erase(&mut out)?;
+                    return Ok((ModelPickerOutcome::Cancelled, text.syntax_highlighting));
                 }
-                exit_pending = None;
                 match key {
                     KeyEvent {
                         code: KeyCode::Char('t'),
@@ -4369,11 +4271,7 @@ pub fn request_permission(
     let mut out = io::stdout();
     let tool = sanitize_inline(tool);
     let summary = single_line(summary, 4 * 1024);
-    let exact_input = sanitize_multiline(&serde_json::to_string_pretty(input)?);
-    let details = structured_permission_preview(&tool, input).map_or(exact_input.clone(), |diff| {
-        format!("{diff}\nExact input JSON:\n{exact_input}")
-    });
-    if details.len() > MAX_PERMISSION_PREVIEW_BYTES {
+    if serde_json::to_vec(input)?.len() > MAX_PERMISSION_PREVIEW_BYTES {
         queue!(
             out,
             Print(RAW_LINE_END),
@@ -4390,14 +4288,15 @@ pub fn request_permission(
         out.flush()?;
         return Ok(PermissionChoice::Deny);
     }
-    render_permission_prompt(
+    let mut selected = 0usize;
+    let mut rendered_rows = render_permission_prompt(
         &mut out,
         &tool,
         input,
         &summary,
-        &details,
         session_available,
-        false,
+        selected,
+        0,
     )?;
     loop {
         match event::read()? {
@@ -4407,13 +4306,7 @@ pub fn request_permission(
                 kind: KeyEventKind::Press,
                 ..
             }) if !modifiers.contains(KeyModifiers::CONTROL) => {
-                queue!(
-                    out,
-                    Print("  Allowed"),
-                    Print(RAW_LINE_END),
-                    Print(RAW_LINE_END)
-                )?;
-                out.flush()?;
+                finish_permission_prompt(&mut out, rendered_rows, "Allowed")?;
                 return Ok(PermissionChoice::Allow);
             }
             Event::Key(KeyEvent {
@@ -4422,13 +4315,11 @@ pub fn request_permission(
                 kind: KeyEventKind::Press,
                 ..
             }) if session_available && !modifiers.contains(KeyModifiers::CONTROL) => {
-                queue!(
-                    out,
-                    Print("  Allowed exact action for this session"),
-                    Print(RAW_LINE_END),
-                    Print(RAW_LINE_END)
+                finish_permission_prompt(
+                    &mut out,
+                    rendered_rows,
+                    "Allowed exact action for this session",
                 )?;
-                out.flush()?;
                 return Ok(PermissionChoice::AllowForSession);
             }
             Event::Key(KeyEvent {
@@ -4436,13 +4327,7 @@ pub fn request_permission(
                 kind: KeyEventKind::Press,
                 ..
             }) => {
-                queue!(
-                    out,
-                    Print("  Denied"),
-                    Print(RAW_LINE_END),
-                    Print(RAW_LINE_END)
-                )?;
-                out.flush()?;
+                finish_permission_prompt(&mut out, rendered_rows, "Denied")?;
                 return Ok(PermissionChoice::Deny);
             }
             Event::Key(KeyEvent {
@@ -4451,73 +4336,92 @@ pub fn request_permission(
                 kind: KeyEventKind::Press,
                 ..
             }) => {
-                queue!(
-                    out,
-                    Print("  Interrupted"),
-                    Print(RAW_LINE_END),
-                    Print(RAW_LINE_END)
-                )?;
-                out.flush()?;
+                finish_permission_prompt(&mut out, rendered_rows, "Interrupted")?;
                 return Ok(PermissionChoice::Interrupt);
             }
-            Event::Resize(_, _) => render_permission_prompt(
-                &mut out,
-                &tool,
-                input,
-                &summary,
-                &details,
-                session_available,
-                true,
-            )?,
+            Event::Key(KeyEvent {
+                code: KeyCode::Up | KeyCode::BackTab,
+                kind: KeyEventKind::Press | KeyEventKind::Repeat,
+                ..
+            }) => {
+                let option_count = if session_available { 3 } else { 2 };
+                selected = selected.checked_sub(1).unwrap_or(option_count - 1);
+                rendered_rows = render_permission_prompt(
+                    &mut out,
+                    &tool,
+                    input,
+                    &summary,
+                    session_available,
+                    selected,
+                    rendered_rows,
+                )?;
+            }
+            Event::Key(KeyEvent {
+                code: KeyCode::Down | KeyCode::Tab,
+                kind: KeyEventKind::Press | KeyEventKind::Repeat,
+                ..
+            }) => {
+                let option_count = if session_available { 3 } else { 2 };
+                selected = (selected + 1) % option_count;
+                rendered_rows = render_permission_prompt(
+                    &mut out,
+                    &tool,
+                    input,
+                    &summary,
+                    session_available,
+                    selected,
+                    rendered_rows,
+                )?;
+            }
+            Event::Key(KeyEvent {
+                code: KeyCode::Enter,
+                kind: KeyEventKind::Press,
+                ..
+            }) => {
+                let choice = match (selected, session_available) {
+                    (0, _) => PermissionChoice::Allow,
+                    (1, true) => PermissionChoice::AllowForSession,
+                    _ => PermissionChoice::Deny,
+                };
+                let outcome = match choice {
+                    PermissionChoice::Allow => "Allowed",
+                    PermissionChoice::AllowForSession => "Allowed exact action for this session",
+                    PermissionChoice::Deny => "Denied",
+                    PermissionChoice::Interrupt => unreachable!("not selectable"),
+                };
+                finish_permission_prompt(&mut out, rendered_rows, outcome)?;
+                return Ok(choice);
+            }
+            Event::Resize(_, _) => {
+                rendered_rows = render_permission_prompt(
+                    &mut out,
+                    &tool,
+                    input,
+                    &summary,
+                    session_available,
+                    selected,
+                    rendered_rows,
+                )?;
+            }
             _ => {}
         }
     }
 }
 
-fn structured_permission_preview(tool: &str, input: &serde_json::Value) -> Option<String> {
-    let path = input
-        .get("file_path")
-        .or_else(|| input.get("path"))
-        .and_then(Value::as_str)
-        .map(sanitize_inline)?;
-    let mut output = String::new();
-    match tool {
-        "Edit" | "MultiEdit" => {
-            let before = input
-                .get("old_string")
-                .or_else(|| input.get("oldText"))
-                .and_then(Value::as_str)?;
-            let after = input
-                .get("new_string")
-                .or_else(|| input.get("newText"))
-                .and_then(Value::as_str)?;
-            output.push_str(&format!("--- {path}\n+++ {path}\n"));
-            for line in sanitize_multiline(before).lines() {
-                output.push_str("- ");
-                output.push_str(line);
-                output.push('\n');
-            }
-            for line in sanitize_multiline(after).lines() {
-                output.push_str("+ ");
-                output.push_str(line);
-                output.push('\n');
-            }
-        }
-        "Write" | "NotebookEdit" => {
-            let content = input
-                .get("content")
-                .or_else(|| input.get("new_source"))
-                .and_then(Value::as_str)?;
-            output.push_str(&format!("--- /dev/null\n+++ {path}\n"));
-            for line in sanitize_multiline(content).lines() {
-                output.push_str("+ ");
-                output.push_str(line);
-                output.push('\n');
-            }
-        }
-        _ => return None,
-    }
-    (output.len() <= MAX_PERMISSION_PREVIEW_BYTES).then_some(output)
+#[derive(Clone, Copy)]
+enum PermissionPromptLineKind {
+    Border,
+    Title,
+    Label,
+    Value,
+    Question,
+    Option { selected: bool },
+    Footer,
+}
+
+struct PermissionPromptLine {
+    text: String,
+    kind: PermissionPromptLineKind,
 }
 
 fn render_permission_prompt(
@@ -4525,99 +4429,276 @@ fn render_permission_prompt(
     tool: &str,
     input: &serde_json::Value,
     summary: &str,
-    details: &str,
     session_available: bool,
-    clear: bool,
-) -> Result<()> {
-    if clear {
-        queue!(
-            out,
-            cursor::MoveToColumn(0),
-            Clear(ClearType::FromCursorDown),
-            Print(RAW_LINE_END)
-        )?;
+    selected: usize,
+    previous_rows: usize,
+) -> Result<usize> {
+    if previous_rows > 0 {
+        erase_permission_prompt(out, previous_rows)?;
     } else {
         queue!(out, Print(RAW_LINE_END))?;
     }
-    queue!(
-        out,
-        SetAttribute(Attribute::Bold),
-        Print("  Permission required"),
-        SetAttribute(Attribute::Reset),
-        Print(RAW_LINE_END),
-        Print(format!("  {tool}")),
-        Print(if summary.is_empty() { "" } else { " · " }),
-        Print(summary),
-        Print(RAW_LINE_END)
-    )?;
-    for line in permission_action_preview(tool, input) {
-        queue!(out, Print(line), Print(RAW_LINE_END))?;
+    let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns).max(20));
+    let lines = permission_prompt_lines(tool, input, summary, session_available, selected, columns);
+    let color = std::env::var_os("NO_COLOR").is_none();
+    for (index, line) in lines.iter().enumerate() {
+        if color {
+            match line.kind {
+                PermissionPromptLineKind::Border => {
+                    queue!(out, SetForegroundColor(Color::Cyan))?;
+                }
+                PermissionPromptLineKind::Title | PermissionPromptLineKind::Question => {
+                    queue!(out, SetAttribute(Attribute::Bold))?;
+                }
+                PermissionPromptLineKind::Label => {
+                    queue!(out, SetForegroundColor(Color::DarkGrey))?;
+                }
+                PermissionPromptLineKind::Value => {}
+                PermissionPromptLineKind::Option { selected: true } => {
+                    queue!(
+                        out,
+                        SetForegroundColor(Color::Cyan),
+                        SetAttribute(Attribute::Bold)
+                    )?;
+                }
+                PermissionPromptLineKind::Option { selected: false }
+                | PermissionPromptLineKind::Footer => {
+                    queue!(out, SetForegroundColor(Color::DarkGrey))?;
+                }
+            }
+        }
+        queue!(out, Print(&line.text))?;
+        if color {
+            queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+        }
+        if index + 1 < lines.len() {
+            queue!(out, Print(RAW_LINE_END))?;
+        }
     }
+    out.flush()?;
+    Ok(lines.len())
+}
+
+fn erase_permission_prompt(out: &mut impl Write, rows: usize) -> io::Result<()> {
+    if rows == 0 {
+        return Ok(());
+    }
+    queue!(out, cursor::MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+    for _ in 1..rows {
+        queue!(
+            out,
+            cursor::MoveUp(1),
+            cursor::MoveToColumn(0),
+            Clear(ClearType::CurrentLine)
+        )?;
+    }
+    Ok(())
+}
+
+fn finish_permission_prompt(
+    out: &mut impl Write,
+    rendered_rows: usize,
+    outcome: &str,
+) -> Result<()> {
+    erase_permission_prompt(out, rendered_rows)?;
     queue!(
         out,
-        Print("  Proposed action:"),
+        Print(format!("  {outcome}")),
         Print(RAW_LINE_END),
-        Print(details),
-        Print(RAW_LINE_END),
-        Print(if session_available {
-            "  [y] allow once   [s] allow exact action for session   [n] deny"
-        } else {
-            "  [y] allow once   [n] deny"
-        }),
-        Print(RAW_LINE_END),
-        Print("  [Esc] deny   [Ctrl-C] interrupt"),
         Print(RAW_LINE_END)
     )?;
     out.flush()?;
     Ok(())
 }
 
-fn permission_action_preview(tool: &str, input: &serde_json::Value) -> Vec<String> {
-    const MAX_PREVIEW_CHARS: usize = 240;
-    let field = |name: &str| input.get(name).and_then(serde_json::Value::as_str);
+fn permission_prompt_lines(
+    tool: &str,
+    input: &serde_json::Value,
+    summary: &str,
+    session_available: bool,
+    selected: usize,
+    columns: usize,
+) -> Vec<PermissionPromptLine> {
+    let columns = columns.max(20);
+    let content_width = columns;
     let mut lines = Vec::new();
-    match tool {
-        "Bash" => {
-            if let Some(command) = field("command") {
-                lines.push(format!("  $ {}", single_line(command, MAX_PREVIEW_CHARS)));
-            }
-        }
-        "Edit" => {
-            if let Some(path) = field("file_path").or_else(|| field("path")) {
-                lines.push(format!("  Edit {}", single_line(path, MAX_PREVIEW_CHARS)));
-            }
-            if let Some(old) = field("old_string") {
-                lines.push(format!("    - {}", single_line(old, MAX_PREVIEW_CHARS)));
-            }
-            if let Some(new) = field("new_string") {
-                lines.push(format!("    + {}", single_line(new, MAX_PREVIEW_CHARS)));
-            }
-        }
-        "Write" | "NotebookEdit" => {
-            if let Some(path) = field("file_path").or_else(|| field("notebook_path")) {
-                lines.push(format!("  {tool} {}", single_line(path, MAX_PREVIEW_CHARS)));
-            }
-            if let Some(content) = field("content").or_else(|| field("new_source")) {
-                let line_count = content.lines().count().max(1);
-                lines.push(format!("    {line_count} line(s) of proposed content"));
-            }
-        }
-        "Read" | "Glob" | "Grep" => {
-            if let Some(path) = field("file_path").or_else(|| field("path")) {
-                lines.push(format!("  Access {}", single_line(path, MAX_PREVIEW_CHARS)));
-            }
-        }
-        "WebFetch" | "WebSearch" => {
-            if let Some(target) = field("url").or_else(|| field("query")) {
-                lines.push(format!(
-                    "  Network target {}",
-                    single_line(target, MAX_PREVIEW_CHARS)
-                ));
-            }
-        }
-        _ => {}
+    let title = visible_line(&format!(" {tool} permission "), columns.saturating_sub(2));
+    let border_fill =
+        "─".repeat(columns.saturating_sub(2 + UnicodeWidthStr::width(title.as_str())));
+    lines.push(PermissionPromptLine {
+        text: format!("╭─{title}{border_fill}"),
+        kind: PermissionPromptLineKind::Border,
+    });
+    lines.push(PermissionPromptLine {
+        text: "  Permission required".to_owned(),
+        kind: PermissionPromptLineKind::Title,
+    });
+    let input_description = input.get("description").and_then(Value::as_str);
+    if !summary.is_empty() && input_description != Some(summary) {
+        push_permission_wrapped(
+            &mut lines,
+            summary,
+            "  ",
+            "  ",
+            content_width,
+            PermissionPromptLineKind::Value,
+        );
     }
+    lines.push(PermissionPromptLine {
+        text: String::new(),
+        kind: PermissionPromptLineKind::Value,
+    });
+    match input.as_object() {
+        Some(fields) if fields.is_empty() => lines.push(PermissionPromptLine {
+            text: "  Input: {}".to_owned(),
+            kind: PermissionPromptLineKind::Label,
+        }),
+        Some(fields) => {
+            for (name, value) in fields {
+                let label = permission_field_label(name);
+                push_permission_wrapped(
+                    &mut lines,
+                    &label,
+                    "  ",
+                    "  ",
+                    content_width,
+                    PermissionPromptLineKind::Label,
+                );
+                let display = match value {
+                    Value::String(value) if value.is_empty() => "\"\"".to_owned(),
+                    Value::String(value) => sanitize_multiline(value),
+                    value => serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned()),
+                };
+                let first_prefix = if name == "command" { "    $ " } else { "    " };
+                push_permission_wrapped(
+                    &mut lines,
+                    &display,
+                    first_prefix,
+                    "      ",
+                    content_width,
+                    PermissionPromptLineKind::Value,
+                );
+            }
+        }
+        None => {
+            lines.push(PermissionPromptLine {
+                text: "  Input".to_owned(),
+                kind: PermissionPromptLineKind::Label,
+            });
+            push_permission_wrapped(
+                &mut lines,
+                &serde_json::to_string(input).unwrap_or_else(|_| "null".to_owned()),
+                "    ",
+                "    ",
+                content_width,
+                PermissionPromptLineKind::Value,
+            );
+        }
+    }
+    lines.push(PermissionPromptLine {
+        text: String::new(),
+        kind: PermissionPromptLineKind::Value,
+    });
+    push_permission_wrapped(
+        &mut lines,
+        "Do you want to proceed?",
+        "  ",
+        "  ",
+        content_width,
+        PermissionPromptLineKind::Question,
+    );
+    let mut options = vec![("Yes", "allow once")];
+    if session_available {
+        options.push((
+            "Yes, and don't ask again",
+            "allow this exact action for the session",
+        ));
+    }
+    options.push(("No", "deny this action"));
+    for (index, (label, description)) in options.into_iter().enumerate() {
+        let marker = if index == selected { "❯" } else { " " };
+        push_permission_wrapped(
+            &mut lines,
+            &format!("{label} · {description}"),
+            &format!("  {marker} "),
+            "    ",
+            content_width,
+            PermissionPromptLineKind::Option {
+                selected: index == selected,
+            },
+        );
+    }
+    push_permission_wrapped(
+        &mut lines,
+        "↑↓ navigate · Enter select · Esc deny · Ctrl-C interrupt",
+        "  ",
+        "  ",
+        content_width,
+        PermissionPromptLineKind::Footer,
+    );
     lines
+}
+
+fn permission_field_label(name: &str) -> String {
+    let name = sanitize_inline(name);
+    name.split('_')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut characters = part.chars();
+            characters.next().map_or_else(String::new, |first| {
+                format!("{}{}", first.to_uppercase(), characters.as_str())
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn push_permission_wrapped(
+    lines: &mut Vec<PermissionPromptLine>,
+    value: &str,
+    first_prefix: &str,
+    continuation_prefix: &str,
+    width: usize,
+    kind: PermissionPromptLineKind,
+) {
+    let mut first = true;
+    for logical in value.split('\n') {
+        let mut remaining = logical;
+        loop {
+            let prefix = if first {
+                first_prefix
+            } else {
+                continuation_prefix
+            };
+            let available = width.saturating_sub(UnicodeWidthStr::width(prefix)).max(1);
+            let mut end = 0usize;
+            let mut used = 0usize;
+            for (index, grapheme) in remaining.grapheme_indices(true) {
+                let grapheme_width = UnicodeWidthStr::width(grapheme).max(1);
+                if used.saturating_add(grapheme_width) > available {
+                    break;
+                }
+                used = used.saturating_add(grapheme_width);
+                end = index + grapheme.len();
+            }
+            if end == 0 && !remaining.is_empty() {
+                end = remaining
+                    .char_indices()
+                    .nth(1)
+                    .map_or(remaining.len(), |(index, _)| index);
+            }
+            let chunk = &remaining[..end];
+            lines.push(PermissionPromptLine {
+                text: format!("{prefix}{chunk}"),
+                kind,
+            });
+            first = false;
+            if end >= remaining.len() {
+                break;
+            }
+            remaining = &remaining[end..];
+        }
+    }
 }
 
 impl Default for InputEditor {
@@ -4714,7 +4795,7 @@ impl InputEditor {
         let InputReadActions {
             scheduled_prompt,
             model_picker,
-            rewind_picker,
+            rewind_picker: _,
             workspace_search,
             terminal_panel,
             transcript_viewer,
@@ -4745,8 +4826,6 @@ impl InputEditor {
         let mut live_status_line = status_line.map(ToOwned::to_owned);
         let mut live_tasks = todos.to_vec();
         let mut live_task_count = task_count;
-        let mut exit_pending: Option<ExitPending> = None;
-        let mut last_escape: Option<Instant> = None;
         let mut hint = String::new();
         let mut kill_ring = VecDeque::<String>::new();
         let mut last_yank: Option<(usize, usize, usize)> = None;
@@ -4864,11 +4943,6 @@ impl InputEditor {
             }
             if let Some(warning) = self.keybindings.take_warning() {
                 hint = warning;
-                needs_redraw = true;
-            }
-            if exit_pending.is_some_and(|pending| pending.remaining(Instant::now()).is_none()) {
-                exit_pending = None;
-                hint.clear();
                 needs_redraw = true;
             }
             let suggestions = if history_search.is_some()
@@ -5016,17 +5090,7 @@ impl InputEditor {
                 needs_redraw = false;
             }
 
-            let poll_for = exit_pending
-                .and_then(|pending| pending.remaining(Instant::now()))
-                .map_or(Duration::from_millis(100), |remaining| {
-                    remaining.min(Duration::from_millis(100))
-                });
-            if !event::poll(poll_for)? {
-                if exit_pending.is_some_and(|pending| pending.remaining(Instant::now()).is_none()) {
-                    exit_pending = None;
-                    hint.clear();
-                    continue;
-                }
+            if !event::poll(Duration::from_millis(100))? {
                 if let Some(prompt) = scheduled_prompt()? {
                     user_activity();
                     if !buffer.trim().is_empty() || !clipboard_images.is_empty() {
@@ -5549,7 +5613,6 @@ impl InputEditor {
                                         hint = "Workspace search cancelled".to_owned();
                                         continue;
                                     }
-                                    Ok(WorkspaceSearchOutcome::Exit) => return Ok(None),
                                     Err(error) => {
                                         hint = format!(
                                             "Workspace search failed: {}",
@@ -5717,26 +5780,6 @@ impl InputEditor {
                         last_yank = None;
                     }
                     hint.clear();
-                    let composer_is_empty = buffer.is_empty() && clipboard_images.is_empty();
-                    let is_exit_key = matches!(
-                        key,
-                        KeyEvent {
-                            code: KeyCode::Char('c'),
-                            modifiers: KeyModifiers::CONTROL,
-                            ..
-                        }
-                    ) || (composer_is_empty
-                        && matches!(
-                            key,
-                            KeyEvent {
-                                code: KeyCode::Char('d'),
-                                modifiers: KeyModifiers::CONTROL,
-                                ..
-                            }
-                        ));
-                    if !is_exit_key {
-                        exit_pending = None;
-                    }
                     match key {
                         KeyEvent {
                             code: KeyCode::Left,
@@ -5893,7 +5936,6 @@ impl InputEditor {
                         } if !file_suggestions.is_empty() => {
                             dismissed_file_suggestions_for = Some((buffer.clone(), cursor_byte));
                             hint = "File suggestions dismissed".to_owned();
-                            last_escape = None;
                         }
                         KeyEvent {
                             code: KeyCode::Up,
@@ -5960,7 +6002,6 @@ impl InputEditor {
                             dismissed_argument_suggestions_for =
                                 Some((buffer.clone(), cursor_byte));
                             hint = "Argument suggestions dismissed".to_owned();
-                            last_escape = None;
                         }
                         KeyEvent {
                             code: KeyCode::Up,
@@ -6004,7 +6045,6 @@ impl InputEditor {
                         } if !suggestions.is_empty() => {
                             dismissed_suggestions_for = Some(buffer.clone());
                             hint = "Suggestions dismissed".to_owned();
-                            last_escape = None;
                         }
                         KeyEvent {
                             code: KeyCode::Tab | KeyCode::Right,
@@ -6179,18 +6219,9 @@ impl InputEditor {
                                 pasted_texts = Arc::new(HashMap::new());
                                 selected_attachment = None;
                                 cursor_byte = 0;
-                                hint = "Input cleared; press Ctrl-C again to exit".to_owned();
-                                exit_pending =
-                                    Some(ExitPending::new(ExitKey::CtrlC, Instant::now()));
-                            } else if arm_or_confirm_exit(
-                                &mut exit_pending,
-                                ExitKey::CtrlC,
-                                Instant::now(),
-                            ) {
-                                rendered.erase(&mut out)?;
-                                return Ok(None);
+                                hint = "Input cleared".to_owned();
                             } else {
-                                hint = exit_pending.expect("exit was armed").hint().to_owned();
+                                hint = "Nothing to interrupt · use /exit to exit".to_owned();
                             }
                         }
                         KeyEvent {
@@ -6198,15 +6229,7 @@ impl InputEditor {
                             modifiers: KeyModifiers::CONTROL,
                             ..
                         } if buffer.is_empty() && clipboard_images.is_empty() => {
-                            if arm_or_confirm_exit(
-                                &mut exit_pending,
-                                ExitKey::CtrlD,
-                                Instant::now(),
-                            ) {
-                                rendered.erase(&mut out)?;
-                                return Ok(None);
-                            }
-                            hint = exit_pending.expect("exit was armed").hint().to_owned();
+                            hint = "Use /exit to exit".to_owned();
                         }
                         KeyEvent {
                             code: KeyCode::Esc, ..
@@ -6214,44 +6237,11 @@ impl InputEditor {
                             buffer.clear();
                             cursor_byte = 0;
                             hint = "Shell mode cancelled".to_owned();
-                            last_escape = None;
                         }
                         KeyEvent {
                             code: KeyCode::Esc, ..
                         } => {
-                            if last_escape.is_some_and(|at| at.elapsed() <= EXIT_WINDOW) {
-                                if buffer.is_empty() && clipboard_images.is_empty() {
-                                    if let Some(ui) =
-                                        self.ui.as_ref().filter(|ui| ui.fullscreen_active())
-                                    {
-                                        ui.render_fullscreen_prompt(&[], 1)?;
-                                    } else {
-                                        rendered.erase(&mut out)?;
-                                    }
-                                    drop(raw_guard.take());
-                                    let outcome = rewind_picker();
-                                    raw_guard = Some(RawModeGuard::enter()?);
-                                    rendered = RenderedInput::default();
-                                    last_escape = None;
-                                    match outcome? {
-                                        ModelPickerOutcome::Selected(checkpoint) => {
-                                            let command = format!("/rewind {checkpoint} --confirm");
-                                            print_committed_prompt(&mut out, &command)?;
-                                            return Ok(Some(PromptRead {
-                                                text: command,
-                                                permission_mode: mode,
-                                                clipboard_images: take_clipboard_images(
-                                                    &mut clipboard_images,
-                                                ),
-                                            }));
-                                        }
-                                        ModelPickerOutcome::Cancelled => {
-                                            hint = "Restore selection cancelled".to_owned();
-                                            continue;
-                                        }
-                                        ModelPickerOutcome::Exit => return Ok(None),
-                                    }
-                                }
+                            if !buffer.is_empty() || !clipboard_images.is_empty() {
                                 if !buffer.trim().is_empty() {
                                     self.push_history(buffer.clone());
                                 }
@@ -6261,10 +6251,8 @@ impl InputEditor {
                                 selected_attachment = None;
                                 cursor_byte = 0;
                                 hint = "Input cleared and saved to history".to_owned();
-                                last_escape = None;
                             } else {
-                                hint = "Press Esc again to clear input".to_owned();
-                                last_escape = Some(Instant::now());
+                                hint = "No active turn · use /exit to exit".to_owned();
                             }
                         }
                         KeyEvent {
@@ -6358,7 +6346,6 @@ impl InputEditor {
                                 ModelPickerOutcome::Cancelled => {
                                     hint = "Model selection cancelled".to_owned();
                                 }
-                                ModelPickerOutcome::Exit => return Ok(None),
                             }
                         }
                         KeyEvent {
@@ -8202,41 +8189,64 @@ fn clear_assistant_markdown_preview(
     Ok(true)
 }
 
-fn write_assistant_stream_delta(
+fn rendered_markdown_rows(lines: &[RenderedLine], columns: usize) -> usize {
+    let columns = columns.max(1);
+    lines
+        .iter()
+        .map(|line| {
+            MESSAGE_GUTTER_WIDTH
+                .saturating_add(UnicodeWidthStr::width(line.plain.as_str()))
+                .max(1)
+                .div_ceil(columns)
+        })
+        .sum()
+}
+
+fn bounded_markdown_preview(
+    lines: &[RenderedLine],
+    columns: usize,
+    max_rows: usize,
+) -> Option<Vec<RenderedLine>> {
+    let columns = columns.max(1);
+    let max_rows = max_rows.max(1);
+    if rendered_markdown_rows(lines, columns) <= max_rows {
+        return None;
+    }
+    let take = lines.len().min(max_rows);
+    let omitted = lines.len().saturating_sub(take);
+    let mut preview = lines[omitted..].to_vec();
+    for (index, line) in preview.iter_mut().enumerate() {
+        let limit = columns.saturating_sub(MESSAGE_GUTTER_WIDTH).max(1);
+        if index == 0 && omitted > 0 {
+            line.plain = format!("… {}", line.plain);
+        }
+        if UnicodeWidthStr::width(line.plain.as_str()) > limit || (index == 0 && omitted > 0) {
+            line.plain = visible_tail_line(&line.plain, limit);
+            line.styles.clear();
+            line.links.clear();
+        }
+    }
+    Some(preview)
+}
+
+fn finish_interrupted_markdown(
     out: &mut impl Write,
-    assistant_open: &mut bool,
-    at_line_start: &mut bool,
-    column: &mut usize,
-    content_columns: usize,
-    delta: &str,
+    color: bool,
+    state: &mut OutputState,
 ) -> io::Result<()> {
-    if delta.is_empty() {
-        return Ok(());
+    let preview_anchor = clear_assistant_markdown_preview(out, state)?;
+    let rendered = state.markdown_stream.finish();
+    let start = state.markdown_committed_lines.min(rendered.lines.len());
+    if start < rendered.lines.len() {
+        write_assistant_markdown_lines_at(
+            out,
+            color,
+            &mut state.assistant_open,
+            &rendered.lines[start..],
+            preview_anchor,
+        )?;
     }
-    let content_columns = content_columns.max(1);
-    for grapheme in delta.graphemes(true) {
-        if !*assistant_open {
-            queue!(out, Print(message_gutter(assistant_bullet())))?;
-            *assistant_open = true;
-            *at_line_start = false;
-        } else if *at_line_start {
-            queue!(out, Print("  "))?;
-            *at_line_start = false;
-        }
-        if grapheme == "\n" {
-            queue!(out, Print(RAW_LINE_END))?;
-            *at_line_start = true;
-            *column = 0;
-            continue;
-        }
-        let width = UnicodeWidthStr::width(grapheme).max(1);
-        if *column > 0 && column.saturating_add(width) > content_columns {
-            queue!(out, Print(RAW_LINE_END), Print("  "))?;
-            *column = 0;
-        }
-        queue!(out, Print(grapheme))?;
-        *column = column.saturating_add(width);
-    }
+    state.markdown_committed_lines = rendered.lines.len();
     Ok(())
 }
 
@@ -8453,6 +8463,31 @@ fn visible_line(value: &str, limit: usize) -> String {
         width = width.saturating_add(grapheme_width);
     }
     output.push('…');
+    output
+}
+
+fn visible_tail_line(value: &str, limit: usize) -> String {
+    let value = sanitize_inline(value);
+    if UnicodeWidthStr::width(value.as_str()) <= limit {
+        return value;
+    }
+    if limit == 0 {
+        return String::new();
+    }
+    let mut graphemes = Vec::new();
+    let mut width = 0usize;
+    for grapheme in value.graphemes(true).rev() {
+        let grapheme_width = UnicodeWidthStr::width(grapheme);
+        if width.saturating_add(grapheme_width).saturating_add(1) > limit {
+            break;
+        }
+        graphemes.push(grapheme);
+        width = width.saturating_add(grapheme_width);
+    }
+    let mut output = String::from("…");
+    for grapheme in graphemes.into_iter().rev() {
+        output.push_str(grapheme);
+    }
     output
 }
 
@@ -8832,24 +8867,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn permission_preview_explains_common_mutating_actions() {
-        let edit = permission_action_preview(
-            "Edit",
-            &serde_json::json!({
-                "file_path":"src/main.rs",
-                "old_string":"old\nvalue",
-                "new_string":"new\nvalue"
-            }),
-        );
-        assert_eq!(
-            edit,
-            vec!["  Edit src/main.rs", "    - old value", "    + new value"]
-        );
-        let bash = permission_action_preview(
+    fn permission_prompt_is_structured_complete_and_width_bounded() {
+        let lines = permission_prompt_lines(
             "Bash",
-            &serde_json::json!({"command":"cargo test\ncargo clippy"}),
+            &serde_json::json!({
+                "command":"cargo test --all-targets && cargo clippy --all-targets",
+                "description":"Run project checks",
+                "timeout_ms":120000
+            }),
+            "Run project checks",
+            true,
+            0,
+            48,
         );
-        assert_eq!(bash, vec!["  $ cargo test cargo clippy"]);
+        let rendered = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.starts_with("╭─ Bash permission"), "{rendered}");
+        assert!(rendered.contains("Do you want to proceed?"), "{rendered}");
+        assert!(rendered.contains("❯ Yes · allow once"), "{rendered}");
+        assert!(rendered.contains("Esc deny"), "{rendered}");
+        assert!(!rendered.contains("Proposed action"), "{rendered}");
+        assert!(!rendered.contains("{\"command\""), "{rendered}");
+        assert_eq!(rendered.matches("Run project checks").count(), 1);
+        assert_eq!(rendered.matches("cargo test").count(), 1);
+        assert!(rendered.contains("Timeout Ms"), "{rendered}");
+        assert!(rendered.contains("120000"), "{rendered}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| UnicodeWidthStr::width(line.text.as_str()) <= 48)
+        );
     }
 
     struct TestScreen {
@@ -9068,39 +9118,6 @@ mod tests {
     }
 
     #[test]
-    fn exit_confirmation_is_key_specific_and_bounded() {
-        let started = Instant::now();
-        for key in [ExitKey::CtrlC, ExitKey::CtrlD] {
-            let mut pending = None;
-            assert!(!arm_or_confirm_exit(&mut pending, key, started));
-            assert!(arm_or_confirm_exit(
-                &mut pending,
-                key,
-                started + EXIT_WINDOW - Duration::from_millis(1)
-            ));
-
-            pending = Some(ExitPending::new(key, started));
-            assert!(!arm_or_confirm_exit(
-                &mut pending,
-                key,
-                started + EXIT_WINDOW
-            ));
-            assert_eq!(
-                pending.expect("re-armed after timeout").armed_at,
-                started + EXIT_WINDOW
-            );
-        }
-
-        let mut pending = Some(ExitPending::new(ExitKey::CtrlC, started));
-        assert!(!arm_or_confirm_exit(
-            &mut pending,
-            ExitKey::CtrlD,
-            started + Duration::from_millis(1)
-        ));
-        assert_eq!(pending.expect("re-armed").key, ExitKey::CtrlD);
-    }
-
-    #[test]
     fn long_status_is_bounded() {
         assert_eq!(visible_line("abcdefgh", 5), "abcd…");
         assert_eq!(visible_line("你好世界", 5), "你好…");
@@ -9130,99 +9147,57 @@ mod tests {
     }
 
     #[test]
-    fn inline_stream_deltas_append_once_without_prefix_redraws() {
+    fn inline_stream_markdown_renders_styles_instead_of_literal_markers() {
+        let mut stream = StreamingMarkdown::new(MarkdownRenderOptions {
+            columns: 80,
+            syntax_highlighting: true,
+        });
+        stream.append("**Bold** and `code`\n");
+        let rendered = stream.finish();
         let mut output = Vec::new();
         let mut assistant_open = false;
-        let mut at_line_start = true;
-        let mut column = 0;
-        write_assistant_stream_delta(
+        write_assistant_markdown_lines_at(
             &mut output,
+            true,
             &mut assistant_open,
-            &mut at_line_start,
-            &mut column,
-            80,
-            "本机走了",
+            &rendered.lines,
+            false,
         )
         .unwrap();
-        write_assistant_stream_delta(
-            &mut output,
-            &mut assistant_open,
-            &mut at_line_start,
-            &mut column,
-            80,
-            " VPN\n继续",
-        )
-        .unwrap();
-        write_assistant_stream_delta(
-            &mut output,
-            &mut assistant_open,
-            &mut at_line_start,
-            &mut column,
-            80,
-            "检查",
-        )
-        .unwrap();
-        assert_eq!(
-            String::from_utf8(output).unwrap(),
-            format!(
-                "{}本机走了 VPN{RAW_LINE_END}  继续检查",
-                message_gutter(assistant_bullet())
-            )
-        );
-        assert!(!at_line_start);
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("Bold"), "{output:?}");
+        assert!(output.contains("code"), "{output:?}");
+        assert!(!output.contains("**Bold**"), "{output:?}");
+        assert!(!output.contains("`code`"), "{output:?}");
+        assert!(output.contains("\u{1b}[1m"), "{output:?}");
     }
 
     #[test]
-    fn inline_stream_delta_is_not_truncated_by_fullscreen_cache_limit() {
-        let mut output = Vec::new();
-        let mut assistant_open = false;
-        let mut at_line_start = true;
-        let mut column = 0;
+    fn inline_stream_markdown_is_not_truncated_by_fullscreen_cache_limit() {
+        let mut state = OutputState::default();
         let delta = format!("{}TAIL", "x".repeat(MAX_FULLSCREEN_STREAM_BYTES + 1));
-        write_assistant_stream_delta(
-            &mut output,
-            &mut assistant_open,
-            &mut at_line_start,
-            &mut column,
-            delta.len() + 1,
-            &delta,
-        )
-        .unwrap();
-        assert!(output.ends_with(b"TAIL"));
-        assert_eq!(
-            output.len(),
-            message_gutter(assistant_bullet()).len() + delta.len()
+        append_bounded_fullscreen_stream(&mut state, &delta);
+        assert_eq!(state.fullscreen_stream.len(), MAX_FULLSCREEN_STREAM_BYTES);
+        assert!(
+            state
+                .markdown_stream
+                .finish()
+                .plain_text()
+                .ends_with("TAIL")
         );
     }
 
     #[test]
-    fn inline_stream_wraps_once_inside_the_message_gutter() {
-        let mut output = Vec::new();
-        let mut assistant_open = false;
-        let mut at_line_start = true;
-        let mut column = 0;
-        let content_columns = conversation_content_columns(12);
-
-        write_assistant_stream_delta(
-            &mut output,
-            &mut assistant_open,
-            &mut at_line_start,
-            &mut column,
-            content_columns,
-            "1234567890AB",
-        )
-        .unwrap();
-
-        assert_eq!(content_columns, 9);
-        assert_eq!(
-            String::from_utf8(output).unwrap(),
-            format!(
-                "{}123456789{RAW_LINE_END}  0AB",
-                message_gutter(assistant_bullet())
-            )
-        );
-        assert_eq!(column, 3);
-        assert!(!at_line_start);
+    fn unstable_markdown_preview_stays_inside_the_available_rows() {
+        let lines = (0..20)
+            .map(|index| RenderedLine {
+                plain: format!("long preview line {index}"),
+                ..RenderedLine::default()
+            })
+            .collect::<Vec<_>>();
+        let preview = bounded_markdown_preview(&lines, 20, 3).unwrap();
+        assert!(rendered_markdown_rows(&preview, 20) <= 3);
+        assert!(preview.first().unwrap().plain.starts_with('…'));
     }
 
     #[test]
@@ -9418,7 +9393,7 @@ mod tests {
             },
             SlashCommandSuggestion {
                 name: "exit".into(),
-                aliases: vec!["quit".into()],
+                aliases: Vec::new(),
                 description: "Exit session".into(),
                 argument_hint: None,
                 execute_on_enter: true,
@@ -9447,7 +9422,8 @@ mod tests {
         );
         assert_eq!(command_matches("/mo", &commands)[0].name, "model");
         assert_eq!(command_matches("/modle", &commands)[0].name, "model");
-        assert_eq!(command_matches("/quit", &commands)[0].name, "exit");
+        assert_eq!(command_matches("/ex", &commands)[0].name, "exit");
+        assert!(command_matches("/quit", &commands).is_empty());
         assert!(command_matches("/model ", &commands).is_empty());
         assert!(command_matches("/model custom", &commands).is_empty());
         assert_eq!(command_argument_hint("/model ", &commands), Some("[model]"));

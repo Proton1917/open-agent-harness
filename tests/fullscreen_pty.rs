@@ -179,14 +179,7 @@ fn fullscreen_tui_scrolls_and_restores_the_primary_screen() {
         "mouse capture was not disabled"
     );
 
-    terminal.write_all(b"\x03").unwrap();
-    let _ = read_until(
-        &mut terminal,
-        &mut pending_output,
-        "Press Ctrl-C again to exit",
-        Duration::from_secs(2),
-    );
-    terminal.write_all(b"\x03").unwrap();
+    terminal.write_all(b"/exit\r").unwrap();
     assert!(wait_for_exit(&mut child, &mut terminal, Duration::from_secs(3)).success());
 }
 
