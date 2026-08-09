@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Normalized session workspace identities before hashing and preserved the exact Git worktree root path, so `/resume` no longer looks in a trailing-separator partition and falsely reports that existing conversations are absent. Bounded inline streaming now owns soft wrapping inside the two-column message gutter, retains one safety column against terminal auto-wrap, and carries display-column state across provider deltas and terminal resizes.
 - Tolerated benign real-provider stream conventions without weakening fail-closed integrity: resent or cumulative tool-call name chunks no longer concatenate into corrupt names, empty-string tool arguments parse as `{}` (absent arguments still fail), Chat terminal usage replays accept empty/partial deltas and null `finish_reason` while content-bearing replays stay rejected, and Responses usage falls back to the latest streamed snapshot when the terminal envelope omits it. Messages streams accept tool_use block starts without an `input` object (normalized to `{}`) and whitespace-only accumulated `input_json_delta` for no-argument calls; non-object inputs stay rejected.
 - Kept the interactive picker description column stable while scrolling and re-wrapped streamed assistant markdown at the live terminal width after a mid-turn resize when no lines were committed yet.
 - Aligned the declared open surface with the provider-neutral general behavior of the static 2026-03-31 comparison snapshot; this does not claim identical source structure, prompts, assets, account behavior, or vendor-specific features.

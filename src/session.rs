@@ -212,7 +212,7 @@ impl SessionStateRoot {
 
     fn project_directory(&self, cwd: &Path) -> Result<PathBuf> {
         let projects = self.private_child("projects")?;
-        ensure_private_bounded_child(&self.root, &projects, &workspace_key(cwd))
+        ensure_private_bounded_child(&self.root, &projects, &session_workspace_key(cwd)?)
     }
 
     pub fn file_history_root(&self) -> Result<PathBuf> {
@@ -1093,7 +1093,7 @@ impl SessionStore {
 
 fn project_directory(cwd: &Path) -> Result<PathBuf> {
     let home = dirs::home_dir().context("无法确定用户主目录")?;
-    let key = workspace_key(cwd);
+    let key = session_workspace_key(cwd)?;
     let harness = home.join(".open-agent-harness");
     ensure_private_component(&harness)?;
     let projects = harness.join("projects");
@@ -1101,6 +1101,15 @@ fn project_directory(cwd: &Path) -> Result<PathBuf> {
     let directory = projects.join(key);
     ensure_private_component(&directory)?;
     Ok(directory)
+}
+
+fn session_workspace_key(cwd: &Path) -> Result<String> {
+    let canonical = fs::canonicalize(cwd)
+        .with_context(|| format!("无法解析 session workspace: {}", cwd.display()))?;
+    if !canonical.is_dir() {
+        bail!("session workspace 不是目录: {}", canonical.display())
+    }
+    Ok(workspace_key(&canonical))
 }
 
 fn ensure_private_component(path: &Path) -> Result<()> {
@@ -1987,6 +1996,35 @@ mod tests {
                 .file_history_root()
                 .unwrap()
                 .starts_with(&canonical_storage)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn equivalent_workspace_spellings_share_one_session_partition() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        make_private_directory(storage.path());
+        let state_root = SessionStateRoot::open(storage.path()).unwrap();
+        let mut with_separator = workspace.path().as_os_str().as_encoded_bytes().to_vec();
+        with_separator.push(b'/');
+        let with_separator = PathBuf::from(std::ffi::OsString::from_vec(with_separator));
+
+        let store = SessionStore::create_in(&with_separator, &state_root, true).unwrap();
+        store
+            .append(&[Message::user_text("same canonical workspace")])
+            .unwrap();
+
+        let listed = SessionStore::list_in(workspace.path(), &state_root, 10).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, store.id);
+        let (_, resumed) =
+            SessionStore::resume_in(workspace.path(), store.id, &state_root, true).unwrap();
+        assert_eq!(
+            resumed,
+            vec![Message::user_text("same canonical workspace")]
         );
     }
 

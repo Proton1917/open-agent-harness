@@ -197,6 +197,7 @@ struct OutputState {
     final_markdown: Option<RenderedMarkdown>,
     inline_streamed_raw: bool,
     inline_stream_at_line_start: bool,
+    inline_stream_column: usize,
     syntax_highlighting: bool,
     trusted_roots: Vec<PathBuf>,
     prompt_color: Option<String>,
@@ -249,6 +250,7 @@ impl Default for OutputState {
             final_markdown: None,
             inline_streamed_raw: false,
             inline_stream_at_line_start: true,
+            inline_stream_column: 0,
             syntax_highlighting: true,
             trusted_roots: Vec::new(),
             prompt_color: None,
@@ -447,7 +449,7 @@ impl ConversationUi {
         state.syntax_highlighting = enabled;
         let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns));
         state.markdown_stream = StreamingMarkdown::new(MarkdownRenderOptions {
-            columns: columns.max(1),
+            columns: conversation_content_columns(columns),
             syntax_highlighting: enabled,
         });
         state.markdown_committed_lines = 0;
@@ -932,6 +934,7 @@ impl ConversationUi {
                 state.pending_stream_chars = 0;
                 state.inline_streamed_raw = false;
                 state.inline_stream_at_line_start = true;
+                state.inline_stream_column = 0;
             }
             QueryEvent::AssistantMessage { display_text, .. } => {
                 let display_chars = display_text.chars().count();
@@ -1245,13 +1248,19 @@ impl ConversationUi {
         clear_status(&mut out, &mut state);
         let _ = clear_assistant_markdown_preview(&mut out, &mut state);
         let mut at_line_start = state.inline_stream_at_line_start;
+        let mut column = state.inline_stream_column;
         let _ = write_assistant_stream_delta(
             &mut out,
             &mut state.assistant_open,
             &mut at_line_start,
+            &mut column,
+            conversation_content_columns(
+                terminal::size().map_or(80, |(columns, _)| usize::from(columns)),
+            ),
             &inline_delta,
         );
         state.inline_stream_at_line_start = at_line_start;
+        state.inline_stream_column = column;
         state.inline_streamed_raw |= !inline_delta.is_empty();
         let _ = resume_inline_active_turn_input(&mut out, &mut state);
         let _ = out.flush();
@@ -1494,14 +1503,14 @@ fn refresh_markdown_stream_columns(state: &mut OutputState) {
     if let Ok((columns, _)) = terminal::size() {
         state
             .markdown_stream
-            .set_columns(usize::from(columns).max(1));
+            .set_columns(conversation_content_columns(usize::from(columns)));
     }
 }
 
 fn reset_markdown_stream(state: &mut OutputState) {
     let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns));
     state.markdown_stream = StreamingMarkdown::new(MarkdownRenderOptions {
-        columns: columns.max(1),
+        columns: conversation_content_columns(columns),
         syntax_highlighting: state.syntax_highlighting,
     });
     state.markdown_committed_lines = 0;
@@ -1509,6 +1518,7 @@ fn reset_markdown_stream(state: &mut OutputState) {
     state.final_markdown = None;
     state.inline_streamed_raw = false;
     state.inline_stream_at_line_start = true;
+    state.inline_stream_column = 0;
 }
 
 fn append_bounded_fullscreen_stream(
@@ -1535,7 +1545,7 @@ fn apply_fullscreen_event(state: &mut OutputState, event: &QueryEvent) {
             state.fullscreen.set_status(None);
             let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns));
             state.markdown_stream = StreamingMarkdown::new(MarkdownRenderOptions {
-                columns: columns.max(1),
+                columns: conversation_content_columns(columns),
                 syntax_highlighting: state.syntax_highlighting,
             });
             state.markdown_committed_lines = 0;
@@ -8061,12 +8071,15 @@ fn write_assistant_stream_delta(
     out: &mut impl Write,
     assistant_open: &mut bool,
     at_line_start: &mut bool,
+    column: &mut usize,
+    content_columns: usize,
     delta: &str,
 ) -> io::Result<()> {
     if delta.is_empty() {
         return Ok(());
     }
-    for segment in delta.split_inclusive('\n') {
+    let content_columns = content_columns.max(1);
+    for grapheme in delta.graphemes(true) {
         if !*assistant_open {
             queue!(out, Print(message_gutter(assistant_bullet())))?;
             *assistant_open = true;
@@ -8075,14 +8088,28 @@ fn write_assistant_stream_delta(
             queue!(out, Print("  "))?;
             *at_line_start = false;
         }
-        if let Some(text) = segment.strip_suffix('\n') {
-            queue!(out, Print(text), Print(RAW_LINE_END))?;
+        if grapheme == "\n" {
+            queue!(out, Print(RAW_LINE_END))?;
             *at_line_start = true;
-        } else {
-            queue!(out, Print(segment))?;
+            *column = 0;
+            continue;
         }
+        let width = UnicodeWidthStr::width(grapheme).max(1);
+        if *column > 0 && column.saturating_add(width) > content_columns {
+            queue!(out, Print(RAW_LINE_END), Print("  "))?;
+            *column = 0;
+        }
+        queue!(out, Print(grapheme))?;
+        *column = column.saturating_add(width);
     }
     Ok(())
+}
+
+fn conversation_content_columns(terminal_columns: usize) -> usize {
+    terminal_columns
+        .saturating_sub(MESSAGE_GUTTER_WIDTH)
+        .saturating_sub(1)
+        .max(1)
 }
 
 fn write_assistant_markdown_lines_at(
@@ -8972,10 +8999,13 @@ mod tests {
         let mut output = Vec::new();
         let mut assistant_open = false;
         let mut at_line_start = true;
+        let mut column = 0;
         write_assistant_stream_delta(
             &mut output,
             &mut assistant_open,
             &mut at_line_start,
+            &mut column,
+            80,
             "本机走了",
         )
         .unwrap();
@@ -8983,11 +9013,20 @@ mod tests {
             &mut output,
             &mut assistant_open,
             &mut at_line_start,
+            &mut column,
+            80,
             " VPN\n继续",
         )
         .unwrap();
-        write_assistant_stream_delta(&mut output, &mut assistant_open, &mut at_line_start, "检查")
-            .unwrap();
+        write_assistant_stream_delta(
+            &mut output,
+            &mut assistant_open,
+            &mut at_line_start,
+            &mut column,
+            80,
+            "检查",
+        )
+        .unwrap();
         assert_eq!(
             String::from_utf8(output).unwrap(),
             format!(
@@ -9003,14 +9042,52 @@ mod tests {
         let mut output = Vec::new();
         let mut assistant_open = false;
         let mut at_line_start = true;
+        let mut column = 0;
         let delta = format!("{}TAIL", "x".repeat(MAX_FULLSCREEN_STREAM_BYTES + 1));
-        write_assistant_stream_delta(&mut output, &mut assistant_open, &mut at_line_start, &delta)
-            .unwrap();
+        write_assistant_stream_delta(
+            &mut output,
+            &mut assistant_open,
+            &mut at_line_start,
+            &mut column,
+            delta.len() + 1,
+            &delta,
+        )
+        .unwrap();
         assert!(output.ends_with(b"TAIL"));
         assert_eq!(
             output.len(),
             message_gutter(assistant_bullet()).len() + delta.len()
         );
+    }
+
+    #[test]
+    fn inline_stream_wraps_once_inside_the_message_gutter() {
+        let mut output = Vec::new();
+        let mut assistant_open = false;
+        let mut at_line_start = true;
+        let mut column = 0;
+        let content_columns = conversation_content_columns(12);
+
+        write_assistant_stream_delta(
+            &mut output,
+            &mut assistant_open,
+            &mut at_line_start,
+            &mut column,
+            content_columns,
+            "1234567890AB",
+        )
+        .unwrap();
+
+        assert_eq!(content_columns, 9);
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!(
+                "{}123456789{RAW_LINE_END}  0AB",
+                message_gutter(assistant_bullet())
+            )
+        );
+        assert_eq!(column, 3);
+        assert!(!at_line_start);
     }
 
     #[test]

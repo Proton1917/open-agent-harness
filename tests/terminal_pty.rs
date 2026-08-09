@@ -120,6 +120,80 @@ fn streamed_response_appends_once_and_reconciles_exact_output_usage() {
 }
 
 #[test]
+fn streamed_response_wraps_inside_the_message_gutter_across_deltas() {
+    let _serial = serial_terminal_test();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_request(&mut stream);
+        let events = [
+            serde_json::json!({"type":"message_start","message":{
+                "type":"message","role":"assistant","id":"wrapped-turn","content":[],
+                "usage":{"input_tokens":3,"output_tokens":0}
+            }}),
+            serde_json::json!({"type":"content_block_start","index":0,"content_block":{
+                "type":"text","text":""
+            }}),
+            serde_json::json!({"type":"content_block_delta","index":0,"delta":{
+                "type":"text_delta","text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            }}),
+            serde_json::json!({"type":"content_block_delta","index":0,"delta":{
+                "type":"text_delta","text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxTAIL"
+            }}),
+            serde_json::json!({"type":"content_block_stop","index":0}),
+            serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
+                "usage":{"output_tokens":5}
+            }),
+            serde_json::json!({"type":"message_stop"}),
+        ]
+        .into_iter()
+        .map(|value| format!("data: {value}\n\n"))
+        .collect::<Vec<_>>();
+        let content_length = events.iter().map(String::len).sum::<usize>();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {content_length}\r\nconnection: close\r\n\r\n"
+        )
+        .unwrap();
+        for event in events {
+            stream.write_all(event.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+    let base_url = format!("HARNESS_BASE_URL=http://{address}");
+    let (mut child, mut terminal) = spawn_terminal(&[&base_url]);
+    let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
+    set_terminal_size(&terminal, 160, 60);
+    let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(3));
+
+    terminal.write_all(b"wrap streamed response\r").unwrap();
+    let mut output = read_until(&mut terminal, "TAIL", Duration::from_secs(5));
+    if !output.contains("\r\n  TAIL") {
+        output.push_str(&read_available(&mut terminal, Duration::from_millis(300)));
+    }
+    let wrap_marker = format!("{}\r\n  TAIL", "x".repeat(77));
+    let marker_start = output
+        .find(&wrap_marker)
+        .unwrap_or_else(|| panic!("{output}"));
+    assert_no_bare_line_feeds(
+        &output.as_bytes()[marker_start..marker_start.saturating_add(wrap_marker.len())],
+    );
+    assert!(child.try_wait().unwrap().is_none());
+
+    wait_for_raw_mode(&terminal, Duration::from_secs(2));
+    terminal.write_all(b"\x03").unwrap();
+    let _ = read_until(
+        &mut terminal,
+        "Press Ctrl-C again to exit",
+        Duration::from_secs(2),
+    );
+    terminal.write_all(b"\x03").unwrap();
+    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    server.join().unwrap();
+}
+
+#[test]
 fn empty_refusal_stream_is_rendered_instead_of_disappearing() {
     let _serial = serial_terminal_test();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

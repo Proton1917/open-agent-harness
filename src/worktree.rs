@@ -1014,6 +1014,9 @@ fn sanitize_name(value: &str) -> Result<String> {
 }
 
 fn corresponding_cwd(root: &Path, relative: &Path) -> PathBuf {
+    if relative.as_os_str().is_empty() || relative == Path::new(".") {
+        return root.to_owned();
+    }
     let candidate = root.join(relative);
     if candidate.is_dir() {
         candidate
@@ -1365,6 +1368,18 @@ mod tests {
         permissions::{PermissionManager, PermissionMode},
         tools::{ToolContext, ToolRegistry},
     };
+
+    #[test]
+    fn repository_root_cwd_keeps_one_workspace_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+
+        for relative in [Path::new(""), Path::new(".")] {
+            let corresponding = corresponding_cwd(&root, relative);
+            assert_eq!(corresponding.as_os_str(), root.as_os_str());
+            assert_eq!(workspace_key(&corresponding), workspace_key(&root));
+        }
+    }
 
     #[tokio::test]
     async fn creates_switches_and_removes_isolated_worktree() {
