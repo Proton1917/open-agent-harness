@@ -7,8 +7,10 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
-use crate::control::ControlInterrupted;
+use crate::{control::ControlInterrupted, terminal::run_cooked_terminal_modal};
 
 use super::{Tool, ToolContext, ToolOutput, object_schema, schema};
 
@@ -214,19 +216,49 @@ fn prompt_interactively(questions: &[Question]) -> Result<HashMap<String, String
     if !io::stdin().is_terminal() {
         bail!("AskUserQuestion 需要交互式终端或 stream-json control handler")
     }
+    run_cooked_terminal_modal(|| prompt_interactively_cooked(questions))
+}
+
+fn prompt_interactively_cooked(questions: &[Question]) -> Result<HashMap<String, String>> {
     let mut answers = HashMap::new();
     for question in questions {
-        eprintln!("\n[{}] {}", question.header, question.question);
+        let width = crossterm::terminal::size()
+            .map_or(80, |(columns, _)| usize::from(columns).max(4))
+            .saturating_sub(1)
+            .max(1);
+        let mut out = io::stderr().lock();
+        writeln!(out)?;
+        write_wrapped_prompt_line(
+            &mut out,
+            &format!("[{}] ", display_text(&question.header)),
+            "  ",
+            &display_text(&question.question),
+            width,
+        )?;
         for (index, option) in question.options.iter().enumerate() {
-            eprintln!("  {}. {} — {}", index + 1, option.label, option.description);
+            let prefix = format!("  {}. ", index + 1);
+            write_wrapped_prompt_line(
+                &mut out,
+                &prefix,
+                &" ".repeat(UnicodeWidthStr::width(prefix.as_str())),
+                &format!(
+                    "{} — {}",
+                    display_text(&option.label),
+                    display_text(&option.description)
+                ),
+                width,
+            )?;
         }
-        eprintln!("  {}. Other / 自定义", question.options.len() + 1);
-        if question.multi_select {
-            eprint!("选择一个或多个编号（逗号分隔），或输入自定义答案: ");
+        writeln!(out, "  {}. Other / 自定义", question.options.len() + 1)?;
+        let instruction = if question.multi_select {
+            "选择一个或多个编号（逗号分隔），或输入自定义答案"
         } else {
-            eprint!("选择编号，或输入自定义答案: ");
-        }
-        io::stderr().flush()?;
+            "选择编号，或输入自定义答案"
+        };
+        write_wrapped_prompt_line(&mut out, "", "", instruction, width)?;
+        write!(out, "> ")?;
+        out.flush()?;
+        drop(out);
         let mut response = String::new();
         io::stdin()
             .read_line(&mut response)
@@ -242,6 +274,60 @@ fn prompt_interactively(questions: &[Question]) -> Result<HashMap<String, String
         answers.insert(question.question.clone(), answer);
     }
     Ok(answers)
+}
+
+fn display_text(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn write_wrapped_prompt_line(
+    out: &mut impl Write,
+    first_prefix: &str,
+    continuation_prefix: &str,
+    text: &str,
+    width: usize,
+) -> Result<()> {
+    let prefix_width =
+        UnicodeWidthStr::width(first_prefix).max(UnicodeWidthStr::width(continuation_prefix));
+    let content_width = width.saturating_sub(prefix_width).max(1);
+    let wrapped = wrap_display_text(text, content_width);
+    for (index, line) in wrapped.iter().enumerate() {
+        writeln!(
+            out,
+            "{}{}",
+            if index == 0 {
+                first_prefix
+            } else {
+                continuation_prefix
+            },
+            line
+        )?;
+    }
+    Ok(())
+}
+
+fn wrap_display_text(value: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let value = display_text(value);
+    if value.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0usize;
+    for grapheme in value.graphemes(true) {
+        let grapheme_width = UnicodeWidthStr::width(grapheme).max(1);
+        if current_width > 0 && current_width.saturating_add(grapheme_width) > width {
+            lines.push(std::mem::take(&mut current));
+            current_width = 0;
+        }
+        current.push_str(grapheme);
+        current_width = current_width.saturating_add(grapheme_width);
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
 }
 
 fn selected_labels(question: &Question, response: &str) -> Option<String> {
@@ -311,6 +397,19 @@ mod tests {
             ..single
         };
         assert_eq!(selected_labels(&multi, "1, 2").as_deref(), Some("A, B"));
+    }
+
+    #[test]
+    fn interactive_prompt_wrapping_respects_unicode_display_width() {
+        let lines = wrap_display_text("中文选项 mixed-width text", 8);
+
+        assert!(lines.len() > 1);
+        assert!(
+            lines
+                .iter()
+                .all(|line| UnicodeWidthStr::width(line.as_str()) <= 8)
+        );
+        assert_eq!(lines.concat(), "中文选项 mixed-width text");
     }
 
     #[test]

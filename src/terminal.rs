@@ -203,7 +203,8 @@ struct OutputState {
     prompt_color: Option<String>,
     active_tools: HashMap<String, ActiveToolDisplay>,
     active_turn_input: Option<ActiveTurnInputFrame>,
-    active_turn_input_inline_saved: bool,
+    active_turn_input_inline_drawn: bool,
+    active_turn_input_anchor_column: u16,
     active_turn_input_modal_depth: usize,
     last_fullscreen_frame: Option<Vec<u8>>,
 }
@@ -211,6 +212,8 @@ struct OutputState {
 #[derive(Clone)]
 struct ActiveTurnInputFrame {
     bytes: Vec<u8>,
+    rows: u16,
+    cursor_row: u16,
 }
 
 struct ToolDisplay {
@@ -256,7 +259,8 @@ impl Default for OutputState {
             prompt_color: None,
             active_tools: HashMap::new(),
             active_turn_input: None,
-            active_turn_input_inline_saved: false,
+            active_turn_input_inline_drawn: false,
+            active_turn_input_anchor_column: 0,
             active_turn_input_modal_depth: 0,
             last_fullscreen_frame: None,
         }
@@ -594,16 +598,20 @@ impl ConversationUi {
     }
 
     fn set_active_turn_input(&self, buffer: &str, cursor_byte: usize, hint: &str) -> Result<()> {
-        let frame = ActiveTurnInputFrame {
-            bytes: render_active_turn_input_frame(buffer, cursor_byte, hint, self.color)?,
-        };
+        let frame = render_active_turn_input_frame(buffer, cursor_byte, hint, self.color)?;
+        let frame_rows = frame.rows;
         let mut state = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.fullscreen_guard.is_none() && state.active_turn_input_inline_drawn {
+            let mut out = io::stdout().lock();
+            suspend_inline_active_turn_input(&mut out, &mut state)?;
+            out.flush()?;
+        }
         state.active_turn_input = Some(frame);
-        state.fullscreen_composer_reserve = 1;
-        state.fullscreen.set_composer_reserve(1);
+        state.fullscreen_composer_reserve = frame_rows;
+        state.fullscreen.set_composer_reserve(frame_rows);
         if state.active_turn_input_modal_depth > 0 {
             return Ok(());
         }
@@ -611,11 +619,7 @@ impl ConversationUi {
             return render_fullscreen_locked(&mut state, None);
         }
         let mut out = io::stdout().lock();
-        if state.active_turn_input_inline_saved {
-            draw_inline_active_turn_input(&mut out, &state)?;
-        } else {
-            resume_inline_active_turn_input(&mut out, &mut state)?;
-        }
+        resume_inline_active_turn_input(&mut out, &mut state)?;
         out.flush()?;
         Ok(())
     }
@@ -1370,7 +1374,7 @@ fn render_active_turn_input_frame(
     cursor_byte: usize,
     hint: &str,
     color: bool,
-) -> Result<Vec<u8>> {
+) -> Result<ActiveTurnInputFrame> {
     let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns).max(1));
     let prefix = if columns >= 2 { "❯ " } else { "❯" };
     let prefix_width = UnicodeWidthStr::width(prefix);
@@ -1379,32 +1383,44 @@ fn render_active_turn_input_frame(
     let cursor_grapheme = buffer[..cursor_byte].graphemes(true).count();
     let (visible, cursor_column, _) =
         visible_around_cursor_window(buffer, cursor_grapheme, available);
-    let mut frame = Vec::with_capacity(columns.saturating_mul(4));
+    let rule = "─".repeat(columns.saturating_sub(1));
+    let mut bytes = Vec::with_capacity(columns.saturating_mul(10));
+    if color {
+        queue!(bytes, SetForegroundColor(Color::DarkGrey))?;
+    }
     queue!(
-        frame,
+        bytes,
         cursor::MoveToColumn(0),
-        Clear(ClearType::CurrentLine)
+        Clear(ClearType::CurrentLine),
+        Print(&rule),
+        Print(RAW_LINE_END),
+        Print(prefix)
     )?;
     if color {
-        queue!(frame, SetForegroundColor(Color::DarkGrey))?;
-    }
-    queue!(frame, Print(prefix))?;
-    if color {
-        queue!(frame, ResetColor)?;
+        queue!(bytes, ResetColor)?;
     }
     if buffer.is_empty() {
         if color {
-            queue!(frame, SetForegroundColor(Color::DarkGrey))?;
+            queue!(bytes, SetForegroundColor(Color::DarkGrey))?;
         }
-        queue!(frame, Print(visible_line(hint, available)))?;
+        queue!(bytes, Print(visible_line(hint, available)))?;
         if color {
-            queue!(frame, ResetColor)?;
+            queue!(bytes, ResetColor)?;
         }
     } else {
-        queue!(frame, Print(visible))?;
+        queue!(bytes, Print(visible))?;
+    }
+    queue!(bytes, Print(RAW_LINE_END))?;
+    if color {
+        queue!(bytes, SetForegroundColor(Color::DarkGrey))?;
+    }
+    queue!(bytes, Print(&rule))?;
+    if color {
+        queue!(bytes, ResetColor)?;
     }
     queue!(
-        frame,
+        bytes,
+        cursor::MoveUp(1),
         cursor::MoveToColumn(
             prefix_width
                 .saturating_add(cursor_column)
@@ -1413,7 +1429,11 @@ fn render_active_turn_input_frame(
         ),
         cursor::Show
     )?;
-    Ok(frame)
+    Ok(ActiveTurnInputFrame {
+        bytes,
+        rows: 3,
+        cursor_row: 1,
+    })
 }
 
 fn draw_inline_active_turn_input(out: &mut impl Write, state: &OutputState) -> io::Result<()> {
@@ -1430,14 +1450,20 @@ fn suspend_inline_active_turn_input(
     out: &mut impl Write,
     state: &mut OutputState,
 ) -> io::Result<()> {
-    if state.active_turn_input_inline_saved {
+    if state.active_turn_input_inline_drawn {
+        let Some(frame) = state.active_turn_input.as_ref() else {
+            state.active_turn_input_inline_drawn = false;
+            return Ok(());
+        };
         queue!(
             out,
+            cursor::MoveUp(frame.cursor_row),
             cursor::MoveToColumn(0),
-            Clear(ClearType::CurrentLine),
-            cursor::RestorePosition
+            Clear(ClearType::FromCursorDown),
+            cursor::MoveUp(1),
+            cursor::MoveToColumn(state.active_turn_input_anchor_column)
         )?;
-        state.active_turn_input_inline_saved = false;
+        state.active_turn_input_inline_drawn = false;
     }
     Ok(())
 }
@@ -1448,13 +1474,27 @@ fn resume_inline_active_turn_input(
 ) -> io::Result<()> {
     if state.active_turn_input.is_none()
         || state.active_turn_input_modal_depth > 0
-        || state.active_turn_input_inline_saved
+        || state.active_turn_input_inline_drawn
     {
         return Ok(());
     }
-    queue!(out, cursor::SavePosition, Print(RAW_LINE_END))?;
-    state.active_turn_input_inline_saved = true;
+    state.active_turn_input_anchor_column = inline_output_column(state);
+    queue!(out, Print(RAW_LINE_END))?;
+    state.active_turn_input_inline_drawn = true;
     draw_inline_active_turn_input(out, state)
+}
+
+fn inline_output_column(state: &OutputState) -> u16 {
+    if !state.assistant_open || !state.inline_streamed_raw || state.inline_stream_at_line_start {
+        return 0;
+    }
+    let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns).max(1));
+    u16::try_from(
+        MESSAGE_GUTTER_WIDTH
+            .saturating_add(state.inline_stream_column)
+            .min(columns.saturating_sub(1)),
+    )
+    .unwrap_or(u16::MAX)
 }
 
 fn suspend_active_turn_input_for_modal(state: &mut OutputState) {
@@ -2360,8 +2400,9 @@ impl ActiveTurnInput {
                 }) => {
                     self.buffer.clear();
                     self.cursor_byte = 0;
-                    self.hint = "Active-turn input cleared".to_owned();
-                    changed = true;
+                    self.hint = "Interrupting the active turn…".to_owned();
+                    self.redraw()?;
+                    return Ok(Some(ActiveTurnAction::Interrupt));
                 }
                 Event::Key(KeyEvent {
                     code: KeyCode::Char(character),
@@ -7759,6 +7800,10 @@ struct RawModeGuard {
     active: bool,
 }
 
+struct RawModeSuspendGuard {
+    restore: bool,
+}
+
 #[cfg(unix)]
 struct SuspendSignalGuard {
     requested: Arc<AtomicBool>,
@@ -7986,6 +8031,96 @@ impl Drop for RawModeGuard {
         );
         let _ = terminal::disable_raw_mode();
     }
+}
+
+impl RawModeSuspendGuard {
+    fn acquire() -> Result<Self> {
+        let mut state = raw_mode_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.depth == 0 {
+            return Ok(Self { restore: false });
+        }
+        let had_bracketed_paste = state.bracketed_paste;
+        let had_keyboard_enhancement = state.keyboard_enhancement;
+        let mut out = io::stdout();
+        if had_keyboard_enhancement {
+            let _ = execute!(out, PopKeyboardEnhancementFlags);
+        }
+        if had_bracketed_paste {
+            let _ = execute!(out, DisableBracketedPaste);
+        }
+        let _ = execute!(
+            out,
+            ResetColor,
+            cursor::Show,
+            cursor::SetCursorStyle::DefaultUserShape
+        );
+        state.keyboard_enhancement = false;
+        state.bracketed_paste = false;
+        if let Err(error) = terminal::disable_raw_mode() {
+            state.bracketed_paste =
+                had_bracketed_paste && execute!(out, EnableBracketedPaste).is_ok();
+            state.keyboard_enhancement = had_keyboard_enhancement
+                && execute!(
+                    out,
+                    PushKeyboardEnhancementFlags(
+                        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                            | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                            | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+                    )
+                )
+                .is_ok();
+            return Err(error.into());
+        }
+        Ok(Self { restore: true })
+    }
+
+    fn restore(&mut self) -> Result<()> {
+        if !self.restore {
+            return Ok(());
+        }
+        let mut state = raw_mode_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.depth == 0 {
+            self.restore = false;
+            return Ok(());
+        }
+        terminal::enable_raw_mode()?;
+        let mut out = io::stdout();
+        state.bracketed_paste = execute!(out, EnableBracketedPaste).is_ok();
+        state.keyboard_enhancement = execute!(
+            out,
+            PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                    | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+            )
+        )
+        .is_ok();
+        self.restore = false;
+        Ok(())
+    }
+}
+
+impl Drop for RawModeSuspendGuard {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+pub(crate) fn run_cooked_terminal_modal<T>(action: impl FnOnce() -> Result<T>) -> Result<T> {
+    let modal = TerminalModalGuard::acquire();
+    let fullscreen = ActiveFullscreenSuspendGuard::acquire()?;
+    let mut raw = RawModeSuspendGuard::acquire()?;
+    let result = action();
+    flush_terminal_input_buffer();
+    let restore = raw.restore();
+    drop(fullscreen);
+    drop(modal);
+    restore?;
+    result
 }
 
 fn compact_display_path(path: &Path, width: usize) -> String {
@@ -9088,6 +9223,20 @@ mod tests {
         );
         assert_eq!(column, 3);
         assert!(!at_line_start);
+    }
+
+    #[test]
+    fn active_turn_input_keeps_two_rules_without_saved_cursor_slots() {
+        let frame = render_active_turn_input_frame("", 0, "esc to interrupt", false).unwrap();
+        let rendered = String::from_utf8(frame.bytes).unwrap();
+
+        assert_eq!(frame.rows, 3);
+        assert_eq!(frame.cursor_row, 1);
+        assert_eq!(rendered.matches(RAW_LINE_END).count(), 2);
+        assert!(rendered.matches('─').count() >= 2, "{rendered:?}");
+        assert!(rendered.contains("❯ esc to interrupt"), "{rendered:?}");
+        assert!(!rendered.contains("\u{1b}7"), "{rendered:?}");
+        assert!(!rendered.contains("\u{1b}8"), "{rendered:?}");
     }
 
     #[test]

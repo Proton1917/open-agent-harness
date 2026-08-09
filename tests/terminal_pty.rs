@@ -1130,16 +1130,18 @@ fn active_turn_terminal_panel_suspends_and_restores_without_cancelling_the_turn(
         "ACTIVE_PANEL_SHELL_OPENED",
         Duration::from_secs(5),
     );
-    let restored = if shell_output.contains("main turn still running") {
-        shell_output
-    } else {
-        read_until(
+    let mut restored = shell_output;
+    if !restored.contains("main turn still running") {
+        restored.push_str(&read_until(
             &mut terminal,
             "main turn still running",
             Duration::from_secs(3),
-        )
-    };
-    assert!(restored.contains("Returned from direct terminal shell"));
+        ));
+    }
+    assert!(
+        restored.contains("Returned from direct terminal shell"),
+        "{restored}"
+    );
     let completed = read_until(
         &mut terminal,
         "ACTIVE_PANEL_TURN_DONE",
@@ -1195,6 +1197,57 @@ fn active_turn_composer_ctrl_c_interrupts_and_returns_to_idle_input() {
     let interrupted = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
     assert!(interrupted.contains("Interrupted"));
     assert!(!interrupted.contains("MUST_NOT_COMMIT"));
+
+    wait_for_raw_mode(&terminal, Duration::from_secs(2));
+    terminal.write_all(b"\x03").unwrap();
+    let _ = read_until(
+        &mut terminal,
+        "Press Ctrl-C again to exit",
+        Duration::from_secs(2),
+    );
+    terminal.write_all(b"\x03").unwrap();
+    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    server.join().unwrap();
+}
+
+#[test]
+fn active_turn_composer_escape_interrupts_and_returns_to_idle_input() {
+    let _serial = serial_terminal_test();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (request_ready_tx, request_ready_rx) = std::sync::mpsc::sync_channel(1);
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_request(&mut stream);
+        request_ready_tx.send(()).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        let response = text_stream("ESCAPE_MUST_NOT_COMMIT");
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            response.len(),
+            response
+        );
+    });
+    let base_url = format!("HARNESS_BASE_URL=http://{address}");
+    let (mut child, mut terminal) = spawn_terminal(&[&base_url]);
+    let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
+
+    terminal
+        .write_all(b"cancel this active turn with escape\r")
+        .unwrap();
+    let active = read_until(&mut terminal, "esc to interrupt", Duration::from_secs(5));
+    assert!(active.matches('─').count() >= 2, "{active}");
+    assert!(!active.contains("\u{1b}7"), "{active}");
+    assert!(!active.contains("\u{1b}8"), "{active}");
+    request_ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("active request was not fully received before interrupt");
+    terminal.write_all(b"\x1b").unwrap();
+    let interrupted = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
+    assert!(interrupted.contains("Interrupted"), "{interrupted}");
+    assert!(!interrupted.contains("ESCAPE_MUST_NOT_COMMIT"));
+    assert!(!interrupted.contains("Active-turn input cleared"));
 
     wait_for_raw_mode(&terminal, Duration::from_secs(2));
     terminal.write_all(b"\x03").unwrap();
@@ -1412,9 +1465,14 @@ fn interactive_prompt_suggestion_cancels_stale_work_rearms_and_accepts() {
     let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
 
     terminal.write_all(b"first turn\r").unwrap();
-    let first = read_until(&mut terminal, "FIRST_TURN_DONE", Duration::from_secs(10));
-    if !first.contains("? for shortcuts") {
-        let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(3));
+    let mut first = read_until(&mut terminal, "FIRST_TURN_DONE", Duration::from_secs(10));
+    let completed_at = first.find("FIRST_TURN_DONE").unwrap();
+    if !first[completed_at..].contains("? for shortcuts") {
+        first.push_str(&read_until(
+            &mut terminal,
+            "? for shortcuts",
+            Duration::from_secs(3),
+        ));
     }
     let accepted_first_suggestion_request = Instant::now();
     while requests.lock().unwrap().len() < 2 {
@@ -1422,7 +1480,7 @@ fn interactive_prompt_suggestion_cancels_stale_work_rearms_and_accepts() {
             accepted_first_suggestion_request.elapsed() < Duration::from_secs(3),
             "prompt suggestion request did not start"
         );
-        thread::sleep(Duration::from_millis(10));
+        let _ = read_available(&mut terminal, Duration::from_millis(20));
     }
     terminal.write_all(b"x").unwrap();
     let typed = read_until(&mut terminal, "❯ x", Duration::from_secs(3));
@@ -1512,6 +1570,77 @@ fn permission_interrupt_rolls_back_turn_and_returns_to_composer() {
     ));
     assert!(output.contains("Interrupted"));
     assert_eq!(output.matches("Permission required").count(), 1);
+    terminal.write_all(b"\x03").unwrap();
+    let _ = read_until(
+        &mut terminal,
+        "Press Ctrl-C again to exit",
+        Duration::from_secs(2),
+    );
+    terminal.write_all(b"\x03").unwrap();
+    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
+    server.join().unwrap();
+}
+
+#[test]
+fn ask_user_question_uses_cooked_wrapped_rows_and_restores_the_active_turn() {
+    let _serial = serial_terminal_test();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let followup_request = Arc::new(Mutex::new(String::new()));
+    let captured = Arc::clone(&followup_request);
+    let server = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        let _ = read_request(&mut first);
+        let response = ask_user_question_stream();
+        write!(
+            first,
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            response.len(),
+            response
+        )
+        .unwrap();
+
+        let (mut second, _) = listener.accept().unwrap();
+        *captured.lock().unwrap() = read_request(&mut second);
+        let response = text_stream("ASK_USER_MODAL_DONE");
+        write!(
+            second,
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            response.len(),
+            response
+        )
+        .unwrap();
+    });
+    let base_url = format!("HARNESS_BASE_URL=http://{address}");
+    let (mut child, mut terminal) = spawn_terminal(&[&base_url]);
+    let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
+    set_terminal_size(&terminal, 50, 30);
+    let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(3));
+
+    terminal.write_all(b"ask me before continuing\r").unwrap();
+    let prompt = read_until(
+        &mut terminal,
+        "输入自定义答案\r\n> ",
+        Duration::from_secs(5),
+    );
+    wait_for_cooked_mode(&terminal, Duration::from_secs(2));
+    assert!(prompt.contains("[Layout]"), "{prompt}");
+    assert!(prompt.contains("  1. Keep lines"), "{prompt}");
+    assert!(prompt.contains("  2. Interrupt"), "{prompt}");
+    assert!(!prompt.contains("Active-turn input cleared"));
+    assert_no_bare_line_feeds(prompt.as_bytes());
+
+    terminal.write_all(b"1\r").unwrap();
+    let completed = read_until(&mut terminal, "ASK_USER_MODAL_DONE", Duration::from_secs(8));
+    assert!(completed.contains("ASK_USER_MODAL_DONE"));
+    wait_for_raw_mode(&terminal, Duration::from_secs(2));
+    let request = followup_request.lock().unwrap();
+    assert!(request.contains("Keep lines"), "{request}");
+    drop(request);
+
+    if !completed.contains("? for shortcuts") {
+        let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(3));
+    }
     terminal.write_all(b"\x03").unwrap();
     let _ = read_until(
         &mut terminal,
@@ -1759,6 +1888,22 @@ fn wait_for_raw_mode(terminal: &File, timeout: Duration) {
     panic!("PTY did not enter raw mode before injected input")
 }
 
+fn wait_for_cooked_mode(terminal: &File, timeout: Duration) {
+    let started = Instant::now();
+    while started.elapsed() < timeout {
+        let mut state = std::mem::MaybeUninit::<libc::termios>::uninit();
+        let result = unsafe { libc::tcgetattr(terminal.as_raw_fd(), state.as_mut_ptr()) };
+        if result == 0 {
+            let state = unsafe { state.assume_init() };
+            if state.c_lflag & libc::ICANON != 0 {
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("PTY did not leave raw mode for interactive modal input")
+}
+
 fn assert_no_bare_line_feeds(output: &[u8]) {
     for (index, byte) in output.iter().enumerate() {
         if *byte == b'\n' {
@@ -1810,6 +1955,41 @@ fn single_tool_stream(id: &str, command: &str) -> String {
         }}),
         serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":id,"name":"Bash","input":{}}}),
         serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":serde_json::json!({"command":command}).to_string()}}),
+        serde_json::json!({"type":"content_block_stop","index":0}),
+        serde_json::json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{}}),
+        serde_json::json!({"type":"message_stop"}),
+    ]
+    .into_iter()
+    .fold(String::new(), |mut body, value| {
+        write!(body, "data: {value}\n\n").expect("writing to a String cannot fail");
+        body
+    })
+}
+
+fn ask_user_question_stream() -> String {
+    let input = serde_json::json!({
+        "questions": [{
+            "question": "Which terminal behavior should remain stable while the model is running?",
+            "header": "Layout",
+            "options": [
+                {
+                    "label": "Keep lines",
+                    "description": "Keep the two composer rules and wrap every option inside the terminal width."
+                },
+                {
+                    "label": "Interrupt",
+                    "description": "Allow Escape to stop the active model request immediately."
+                }
+            ],
+            "multiSelect": false
+        }]
+    });
+    [
+        serde_json::json!({"type":"message_start","message":{
+            "type":"message","role":"assistant","id":"ask-user-turn","content":[],"usage":{}
+        }}),
+        serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"ask-user-tool","name":"AskUserQuestion","input":{}}}),
+        serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":input.to_string()}}),
         serde_json::json!({"type":"content_block_stop","index":0}),
         serde_json::json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{}}),
         serde_json::json!({"type":"message_stop"}),
