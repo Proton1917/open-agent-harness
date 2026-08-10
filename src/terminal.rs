@@ -29,6 +29,9 @@ use unicode_width::UnicodeWidthStr;
 #[cfg(unix)]
 use std::sync::atomic::AtomicBool;
 
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
 use crate::{
     clipboard::{ClipboardImage, read_clipboard_image, write_clipboard_text},
     config::ModelOption,
@@ -7908,6 +7911,94 @@ fn install_terminal_signal_restore() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn install_terminal_disconnect_watchdog() -> Result<()> {
+    static INSTALL: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    INSTALL
+        .get_or_init(|| {
+            let descriptor = unsafe { libc::dup(libc::STDIN_FILENO) };
+            if descriptor < 0 {
+                return Err(format!(
+                    "cannot duplicate terminal input for disconnect monitoring: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor) };
+            let flags = unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_GETFD) };
+            if flags < 0
+                || unsafe {
+                    libc::fcntl(
+                        descriptor.as_raw_fd(),
+                        libc::F_SETFD,
+                        flags | libc::FD_CLOEXEC,
+                    )
+                } < 0
+            {
+                return Err(format!(
+                    "cannot make terminal disconnect monitor private: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            std::thread::Builder::new()
+                .name("terminal-disconnect-watchdog".to_owned())
+                .spawn(move || {
+                    loop {
+                        match terminal_fd_disconnected(
+                            descriptor.as_raw_fd(),
+                            Duration::from_secs(1),
+                        ) {
+                            Ok(true) => {
+                                force_restore_terminal();
+                                std::process::exit(128 + signal_hook::consts::signal::SIGHUP);
+                            }
+                            Ok(false) => std::thread::sleep(Duration::from_millis(10)),
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .map_err(|error| format!("cannot start terminal disconnect watchdog: {error}"))?;
+            Ok(())
+        })
+        .as_ref()
+        .map(|_| ())
+        .map_err(|error| anyhow::anyhow!(error.clone()))
+}
+
+#[cfg(unix)]
+fn terminal_fd_disconnected(descriptor: RawFd, timeout: Duration) -> io::Result<bool> {
+    let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    let mut poll_descriptor = libc::pollfd {
+        fd: descriptor,
+        // Darwin's poll does not reliably surface a pipe or PTY hangup when
+        // events is zero. Request readability but never consume input; the
+        // watchdog checks only error bits and briefly backs off when ordinary
+        // input wakes it, leaving crossterm as the sole reader.
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let result = unsafe { libc::poll(&mut poll_descriptor, 1, timeout_ms) };
+        if result > 0 {
+            let disconnected =
+                poll_descriptor.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0;
+            return Ok(disconnected);
+        }
+        if result == 0 {
+            return Ok(false);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn install_terminal_disconnect_watchdog() -> Result<()> {
+    Ok(())
+}
+
 fn force_restore_terminal() {
     let mut raw = raw_mode_state()
         .lock()
@@ -7963,6 +8054,7 @@ impl RawModeGuard {
     fn enter() -> Result<Self> {
         install_terminal_panic_restore();
         install_terminal_signal_restore()?;
+        install_terminal_disconnect_watchdog()?;
         let mut state = raw_mode_state()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -8865,6 +8957,19 @@ fn mode_label(mode: PermissionMode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_disconnect_probe_detects_hangup_without_consuming_input() {
+        let mut descriptors = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(descriptors.as_mut_ptr()) }, 0);
+        let reader = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
+        let writer = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
+
+        assert!(!terminal_fd_disconnected(reader.as_raw_fd(), Duration::ZERO).unwrap());
+        drop(writer);
+        assert!(terminal_fd_disconnected(reader.as_raw_fd(), Duration::from_secs(1)).unwrap());
+    }
 
     #[test]
     fn permission_prompt_is_structured_complete_and_width_bounded() {

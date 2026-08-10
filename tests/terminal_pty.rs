@@ -1668,6 +1668,47 @@ fn spawn_terminal(extra_env: &[&str]) -> (Child, File) {
     spawn_terminal_with_args(extra_env, &[])
 }
 
+#[test]
+fn closing_terminal_exits_even_when_sighup_delivery_is_blocked() {
+    let _serial = serial_terminal_test();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (request_seen_tx, request_seen_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let started = Instant::now();
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(started.elapsed() < Duration::from_secs(10));
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("terminal disconnect server failed: {error}"),
+            }
+        };
+        let _ = read_request(&mut stream);
+        request_seen_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    });
+    let base_url = format!("HARNESS_BASE_URL=http://{address}");
+    let (mut child, mut terminal) = spawn_terminal_with_options(&[&base_url], &[], true);
+    let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
+    wait_for_raw_mode(&terminal, Duration::from_secs(2));
+    terminal.write_all(b"keep the request active\r").unwrap();
+    let _ = read_until(&mut terminal, "esc to interrupt", Duration::from_secs(3));
+    request_seen_rx
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap();
+
+    drop(terminal);
+    let status = wait_for_exit(&mut child, None, Duration::from_secs(3));
+    assert_eq!(status.code(), Some(128 + libc::SIGHUP));
+    release_tx.send(()).unwrap();
+    server.join().unwrap();
+}
+
 fn serial_terminal_test() -> MutexGuard<'static, ()> {
     static SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
     SERIAL
@@ -1677,6 +1718,14 @@ fn serial_terminal_test() -> MutexGuard<'static, ()> {
 }
 
 fn spawn_terminal_with_args(extra_env: &[&str], extra_args: &[&str]) -> (Child, File) {
+    spawn_terminal_with_options(extra_env, extra_args, false)
+}
+
+fn spawn_terminal_with_options(
+    extra_env: &[&str],
+    extra_args: &[&str],
+    block_sighup: bool,
+) -> (Child, File) {
     let mut master = -1;
     let mut slave = -1;
     let size = libc::winsize {
@@ -1723,12 +1772,21 @@ fn spawn_terminal_with_args(extra_env: &[&str], extra_args: &[&str]) -> (Child, 
         command.env(name, value);
     }
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
             if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());
+            }
+            if block_sighup {
+                let mut signals = std::mem::zeroed::<libc::sigset_t>();
+                if libc::sigemptyset(&mut signals) < 0
+                    || libc::sigaddset(&mut signals, libc::SIGHUP) < 0
+                    || libc::sigprocmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut()) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         });
