@@ -9,9 +9,11 @@ pub fn normalize_for_api(messages: &[Message]) -> Vec<Message> {
         .iter()
         .filter_map(normalize_message)
         .collect::<Vec<_>>();
-    let merged = merge_adjacent_roles(normalized);
+    // Collect adjacent history fragments before repairing late/missing tool
+    // results, then preserve the protocol boundary between results and text.
+    let merged = merge_adjacent_roles(normalized, false);
     let repaired = repair_tool_pairing(merged);
-    let mut normalized = merge_adjacent_roles(repaired);
+    let mut normalized = merge_adjacent_roles(repaired, true);
     if normalized
         .first()
         .is_some_and(|message| message.role == Role::Assistant)
@@ -67,7 +69,11 @@ fn repair_tool_pairing(messages: Vec<Message>) -> Vec<Message> {
                 let user = messages
                     .next_if(|next| next.role == Role::User)
                     .unwrap_or_else(|| Message::tool_results(Vec::new()));
-                repaired.push(repair_result_turn(user, &tool_ids));
+                let (results, remaining) = repair_result_turn(user, &tool_ids);
+                repaired.push(results);
+                if let Some(remaining) = remaining {
+                    repaired.push(remaining);
+                }
             }
             Role::User => {
                 strip_tool_results(&mut message);
@@ -108,7 +114,7 @@ fn sanitize_tool_uses(message: &mut Message) -> Vec<String> {
     ids
 }
 
-fn repair_result_turn(user: Message, tool_ids: &[String]) -> Message {
+fn repair_result_turn(user: Message, tool_ids: &[String]) -> (Message, Option<Message>) {
     let expected = tool_ids.iter().map(String::as_str).collect::<HashSet<_>>();
     let mut results = HashMap::with_capacity(tool_ids.len());
     let mut remaining = Vec::new();
@@ -126,7 +132,7 @@ fn repair_result_turn(user: Message, tool_ids: &[String]) -> Message {
         }
     }
 
-    let mut blocks = Vec::with_capacity(tool_ids.len().saturating_add(remaining.len()));
+    let mut blocks = Vec::with_capacity(tool_ids.len());
     for id in tool_ids {
         blocks.push(results.remove(id).unwrap_or_else(|| {
             json!({
@@ -137,8 +143,11 @@ fn repair_result_turn(user: Message, tool_ids: &[String]) -> Message {
             })
         }));
     }
-    blocks.extend(remaining);
-    Message::tool_results(blocks)
+    let remaining = (!remaining.is_empty()).then_some(Message {
+        role: Role::User,
+        content: Value::Array(remaining),
+    });
+    (Message::tool_results(blocks), remaining)
 }
 
 fn strip_tool_results(message: &mut Message) {
@@ -149,11 +158,24 @@ fn strip_tool_results(message: &mut Message) {
     message.content = Value::Array(blocks);
 }
 
-fn merge_adjacent_roles(messages: Vec<Message>) -> Vec<Message> {
+fn contains_tool_result(message: &Message) -> bool {
+    message.content.as_array().is_some_and(|blocks| {
+        blocks
+            .iter()
+            .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+    })
+}
+
+fn merge_adjacent_roles(messages: Vec<Message>, preserve_result_boundaries: bool) -> Vec<Message> {
     let mut merged: Vec<Message> = Vec::new();
     for message in messages {
         match merged.last_mut() {
-            Some(previous) if previous.role == message.role => {
+            Some(previous)
+                if previous.role == message.role
+                    && (!preserve_result_boundaries
+                        || message.role != Role::User
+                        || contains_tool_result(previous) == contains_tool_result(&message)) =>
+            {
                 let mut blocks = content_blocks(&previous.content);
                 blocks.extend(content_blocks(&message.content));
                 previous.content = Value::Array(blocks);
@@ -187,7 +209,7 @@ mod tests {
 
         let normalized = normalize_for_api(&messages);
 
-        assert_eq!(normalized.len(), 3);
+        assert_eq!(normalized.len(), 4);
         let result_turn = blocks(&normalized[2]);
         assert_eq!(
             result_turn
@@ -198,7 +220,8 @@ mod tests {
         );
         assert_eq!(result_turn[0]["tool_use_id"], "t1");
         assert_eq!(result_turn[0]["content"], "actual result");
-        assert_eq!(result_turn[1]["text"], "keep this text");
+        assert_eq!(result_turn.len(), 1);
+        assert_eq!(blocks(&normalized[3])[0]["text"], "keep this text");
     }
 
     #[test]
@@ -220,12 +243,60 @@ mod tests {
         let normalized = normalize_for_api(&messages);
 
         let result_turn = blocks(&normalized[2]);
-        assert_eq!(result_turn.len(), 3);
+        assert_eq!(result_turn.len(), 2);
         assert_eq!(result_turn[0]["tool_use_id"], "a");
         assert_eq!(result_turn[0]["is_error"], true);
         assert_eq!(result_turn[1]["tool_use_id"], "b");
         assert_eq!(result_turn[1]["content"], "first");
-        assert_eq!(result_turn[2]["text"], "keep");
+        assert_eq!(blocks(&normalized[3])[0]["text"], "keep");
+    }
+
+    #[test]
+    fn interrupted_results_and_followup_text_remain_separate_in_every_wire_format() {
+        use crate::protocol::{ApiFormat, ChatTokensField, RequestParts, encode_request};
+        let history = vec![
+            Message::user_text("run the tool"),
+            Message::assistant(vec![
+                json!({"type":"tool_use","id":"pending","name":"Read","input":{}}),
+            ]),
+            Message::user_text("The user interrupted this turn."),
+            Message::user_text("Continue with the next instruction."),
+        ];
+        let normalized = normalize_for_api(&history);
+        assert_eq!(normalized.len(), 4);
+        assert_eq!(blocks(&normalized[2]).len(), 1);
+        assert_eq!(blocks(&normalized[2])[0]["tool_use_id"], "pending");
+        assert_eq!(blocks(&normalized[2])[0]["is_error"], true);
+        assert_eq!(blocks(&normalized[3]).len(), 2);
+        assert_eq!(
+            blocks(&normalized[3])[0]["text"],
+            "The user interrupted this turn."
+        );
+        assert_eq!(
+            blocks(&normalized[3])[1]["text"],
+            "Continue with the next instruction."
+        );
+        assert_eq!(normalize_for_api(&normalized), normalized);
+        for format in [
+            ApiFormat::Messages,
+            ApiFormat::ChatCompletions,
+            ApiFormat::Responses,
+        ] {
+            encode_request(
+                format,
+                RequestParts {
+                    model: "fixture",
+                    max_tokens: 16,
+                    system: "fixture",
+                    messages: &normalized,
+                    tools: &[],
+                    stream: false,
+                    chat_tokens_field: ChatTokensField::MaxCompletionTokens,
+                    include_stream_usage: true,
+                },
+            )
+            .unwrap();
+        }
     }
 
     #[test]

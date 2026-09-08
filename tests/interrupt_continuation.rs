@@ -3,7 +3,7 @@ use std::{
     net::{TcpListener, TcpStream},
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use open_agent_harness::{
@@ -53,6 +53,24 @@ fn response(stream: &mut TcpStream, content: Value, stop: &str) {
         "content":content, "stop_reason":stop})
     .to_string();
     write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+}
+
+fn accept_with_deadline(listener: &TcpListener) -> TcpStream {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(10))
+            }
+            Err(error) => panic!("mock request did not arrive: {error}"),
+        }
+    }
 }
 
 fn engine(
@@ -194,8 +212,9 @@ async fn user_interrupt_preserves_completed_write_partial_text_and_followup_cont
 async fn interrupted_tool_batch_keeps_finished_results_and_repairs_pending_pairs() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
     let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let mut stream = accept_with_deadline(&listener);
         request(&mut stream);
         response(
             &mut stream,
@@ -204,6 +223,31 @@ async fn interrupted_tool_batch_keeps_finished_results_and_repairs_pending_pairs
                 {"type":"tool_use", "id":"pending", "name":"Bash", "input":{"command":"sleep 10"}},
             ]),
             "tool_use",
+        );
+        drop(stream);
+        let mut continued = accept_with_deadline(&listener);
+        let body = request(&mut continued);
+        let messages = body["messages"].as_array().unwrap();
+        for message in messages {
+            if message["role"] != "user" {
+                continue;
+            }
+            let Some(blocks) = message["content"].as_array() else {
+                continue;
+            };
+            if blocks.iter().any(|block| block["type"] == "tool_result") {
+                assert!(blocks.iter().all(|block| block["type"] == "tool_result"));
+            }
+        }
+        assert!(
+            body["messages"]
+                .to_string()
+                .contains("Completed work is retained")
+        );
+        response(
+            &mut continued,
+            json!([{"type":"text","text":"continued after interruption"}]),
+            "end_turn",
         );
     });
     let workspace = tempfile::tempdir().unwrap();
@@ -227,7 +271,6 @@ async fn interrupted_tool_batch_keeps_finished_results_and_repairs_pending_pairs
             .unwrap()
             .is_none()
     );
-    server.join().unwrap();
     assert_eq!(
         std::fs::read_to_string(workspace.path().join("result.txt")).unwrap(),
         "kept"
@@ -245,6 +288,15 @@ async fn interrupted_tool_batch_keeps_finished_results_and_repairs_pending_pairs
     assert_eq!(results[1]["tool_use_id"], "pending");
     assert_eq!(results[1]["is_error"], true);
     let checkpoint = engine.last_checkpoint().unwrap();
+    assert_eq!(
+        engine
+            .run_turn("continue after cancellation".into())
+            .await
+            .unwrap()
+            .text,
+        "continued after interruption"
+    );
+    server.join().unwrap();
     engine.rewind_files(checkpoint).unwrap();
     assert!(!workspace.path().join("result.txt").exists());
     engine.shutdown().await;
