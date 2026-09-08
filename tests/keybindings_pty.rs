@@ -184,10 +184,10 @@ fn modal_model_picker_and_todo_toggle_preserve_the_draft() {
     );
 
     session.write_all(b"\x0f");
-    session.read_until("transcript compact", Duration::from_secs(3));
-    session.write_all(b"\x05");
     session.read_until("transcript all", Duration::from_secs(3));
-    session.write_all(b"q");
+    session.write_all(b"\x05");
+    session.read_until("transcript compact", Duration::from_secs(3));
+    session.write_all(b"\x0f");
     let transcript_closed = session.read_until("Returned from transcript", Duration::from_secs(3));
     assert!(
         transcript_closed.contains("draft-kept"),

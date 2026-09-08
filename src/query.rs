@@ -19,7 +19,7 @@ use crate::{
     image_processing::normalize_user_content_images,
     messages::normalize_for_api,
     permissions::PermissionMode,
-    prompt::{permission_mode_section, registered_tools_section},
+    prompt::{permission_mode_section, registered_tools_section, with_runtime_model_context},
     protocol::{ReasoningEffort, validate_direct_user_content},
     session::sanitize_transport_text,
     skills::{
@@ -1700,7 +1700,10 @@ impl QueryEngine {
 
     fn estimated_tokens_for(&self, history: &[Message]) -> usize {
         let messages = estimate_messages(&normalize_for_api(history));
-        let system = rough_token_count(&self.effective_system_prompt(), 4);
+        let system = rough_token_count(
+            &with_runtime_model_context(&self.effective_system_prompt(), &self.model),
+            4,
+        );
         let tools = self
             .registry
             .definitions()
@@ -1719,7 +1722,8 @@ impl QueryEngine {
     }
 
     pub fn context_report(&self) -> ContextUsageReport {
-        let effective_system = self.effective_system_prompt();
+        let effective_system =
+            with_runtime_model_context(&self.effective_system_prompt(), &self.model);
         let definitions = self.registry.definitions();
         let messages = normalize_for_api(&self.messages);
         ContextUsageReport::analyze(
@@ -1812,6 +1816,14 @@ impl QueryEngine {
     pub fn diff_files(&self, checkpoint: uuid::Uuid) -> Result<(DiffStats, usize)> {
         self.tool_context
             .diff_file_checkpoint(checkpoint, self.messages.len())
+    }
+
+    /// Forward changes made since a checkpoint. `diff_files` remains the
+    /// dry-run preview of restoring that checkpoint for rewind callers.
+    pub fn changes_since_checkpoint(&self, checkpoint: uuid::Uuid) -> Result<(DiffStats, usize)> {
+        let (mut stats, message_count) = self.diff_files(checkpoint)?;
+        std::mem::swap(&mut stats.insertions, &mut stats.deletions);
+        Ok((stats, message_count))
     }
 
     /// Returns the latest successfully committed top-level checkpoint created

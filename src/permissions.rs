@@ -382,6 +382,29 @@ impl PermissionManager {
         true
     }
 
+    /// An explicit action in the root terminal can leave a session Plan mode.
+    /// Model/control callers must use the guarded transition above instead.
+    /// A startup Plan lock remains authoritative for every caller.
+    pub fn set_terminal_user_mode(&self, next: PermissionMode) -> Result<PermissionMode> {
+        if !self.interactive {
+            bail!("permission mode shortcut requires the interactive root terminal")
+        }
+        if self.mode == PermissionMode::Plan && next != PermissionMode::Plan {
+            bail!("plan mode is locked by startup configuration")
+        }
+        if !matches!(
+            next,
+            PermissionMode::Default | PermissionMode::AcceptEdits | PermissionMode::Plan
+        ) {
+            bail!("terminal mode cycling cannot enable bypass permissions")
+        }
+        *self
+            .session_mode
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(next);
+        Ok(self.effective_mode())
+    }
+
     pub fn exit_plan_mode(&self) -> Result<bool> {
         if self.mode == PermissionMode::Plan {
             bail!("用户从命令行或可信设置锁定了 plan 模式，工具不能解除")
@@ -3280,6 +3303,42 @@ mod tests {
         assert!(dynamic.set_session_mode(PermissionMode::Default).is_err());
         assert!(dynamic.exit_plan_mode().unwrap());
         assert_eq!(dynamic.effective_mode(), PermissionMode::Default);
+    }
+
+    #[test]
+    fn explicit_terminal_mode_exit_changes_actual_tool_policy_without_unlocking_models() {
+        let manager = PermissionManager::new(
+            PermissionMode::Default,
+            true,
+            vec!["Write(*)".to_owned()],
+            vec![],
+        );
+        let clone = manager.clone();
+        manager.enter_plan_mode();
+        assert_eq!(
+            clone.decide("Write", "file", false, false, false).unwrap(),
+            PermissionDecision::Deny
+        );
+        assert!(manager.set_session_mode(PermissionMode::Default).is_err());
+        manager
+            .set_terminal_user_mode(PermissionMode::Default)
+            .unwrap();
+        assert_eq!(
+            clone.decide("Write", "file", false, false, false).unwrap(),
+            PermissionDecision::Allow
+        );
+        assert!(
+            manager
+                .set_terminal_user_mode(PermissionMode::BypassPermissions)
+                .is_err()
+        );
+        let locked = PermissionManager::new(PermissionMode::Plan, true, vec![], vec![]);
+        assert!(
+            locked
+                .set_terminal_user_mode(PermissionMode::Default)
+                .is_err()
+        );
+        assert_eq!(locked.effective_mode(), PermissionMode::Plan);
     }
 
     #[test]

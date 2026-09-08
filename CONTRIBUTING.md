@@ -170,6 +170,19 @@ cargo build --locked --release
 scripts/audit-harness.sh
 ```
 
+## 终端行为差分测试
+
+`tests/differential_cli.rs` 用真实 PTY 驱动两个独立 CLI，并用本地 Messages mock 返回相同的确定性模型响应。`tests/fixtures/terminal-behavior-cases.json` 保存可重放的通用场景：帮助和双击退出、权限模式循环、Other 单选与多选、rewind 取消、工具中断后继续、工具输出展开后继续。比较对象是界面状态、操作效果与后续请求内容；这不构成像素或整个产品兼容的声明。
+
+启动适配放在仓库外的 JSON 中，包含 `adapters.candidate` 与 `adapters.reference`。各项填写 `executable`、`args`、`env`，可选 `files` 为隔离目录内的相对文件名到文本的映射。`{candidate}` 解析为本次构建的 harness，`{root}` 是每次新建的临时用户/工作目录，`{endpoint}` 是本地 mock 地址。省略 `cases` 就使用仓库场景，也可提供有界的自定义场景。参考程序须单独安装；适配器应关闭遥测、插件和额外服务，只使用虚构凭据及 loopback endpoint，并显式选择双方共有的模式和权限。
+
+```bash
+OAH_DIFFERENTIAL_SPEC="$HOME/.open-agent-harness/testing/terminal-reference.json" \
+  cargo test --locked --test differential_cli -- --ignored --nocapture
+```
+
+这个入口需要显式参考配置，因此不放进默认 CI；默认 `cargo test` 仍覆盖同类核心行为的独立 PTY、权限、协议和状态测试。修改交互时应同时运行相应差分场景，失败时检查真实界面和请求，不能只修改期望值来适配实现。覆盖账本的条目完成也不能代替行为测试。
+
 ## Pull Request 检查表
 
 - [ ] Harness 核心与主体可执行程序仍以 Rust 实现；辅助工具透明、范围明确且理由充分。

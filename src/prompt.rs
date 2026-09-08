@@ -1,5 +1,18 @@
 use crate::permissions::PermissionMode;
 
+/// Append stable per-request configuration metadata. The API client uses the
+/// actual requested model, including temporary skill/subagent overrides.
+pub fn with_runtime_model_context(system: &str, model: &str) -> String {
+    let identifier = if crate::config::validate_model_id(model).is_ok() {
+        serde_json::Value::String(model.to_owned()).to_string()
+    } else {
+        "unavailable (invalid model identifier)".to_owned()
+    };
+    format!(
+        "{system}\n\n# Runtime model context\n\nConfigured API model identifier for this request: {identifier}.\n\nThis is trusted runtime configuration for the current request and takes precedence over model identities guessed in earlier messages. When asked what model you are, report this configured identifier as configuration metadata. It may be a routing alias; it does not independently verify the underlying model weights, provider, or training organization. Do not invent a different model version or unsupported identity details."
+    )
+}
+
 pub fn default_system_prompt() -> String {
     String::from(
         r#"You are an open, provider-neutral coding agent running inside a terminal harness. Work with the user on software-engineering tasks and own the outcome of work you accept.
@@ -127,6 +140,18 @@ fn permission_mode_label(mode: PermissionMode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_model_context_keeps_identifiers_quoted_and_bounded() {
+        let model = "provider/model\"variant";
+        let system = with_runtime_model_context("base instructions", model);
+        assert!(system.starts_with("base instructions\n\n"));
+        assert!(system.contains(&serde_json::to_string(model).unwrap()));
+        let invalid = with_runtime_model_context("base", &"invalid\n".repeat(1000));
+        assert!(!invalid.contains("invalid\n"));
+        assert!(invalid.contains("unavailable"));
+        assert!(invalid.len() < 2048);
+    }
 
     #[test]
     fn prompt_contains_dynamic_harness_sections() {

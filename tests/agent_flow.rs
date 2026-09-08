@@ -98,6 +98,17 @@ async fn foreground_agent_uses_independent_history_and_returns_to_parent() {
             .iter()
             .all(|request| request["model"] == "updated-model")
     );
+    for request in requests.iter() {
+        let system = request["system"].as_str().unwrap();
+        assert!(
+            system.contains("Configured API model identifier for this request: \"updated-model\""),
+            "{system}"
+        );
+        assert!(
+            !system.contains("\"test-model\""),
+            "stale model identity: {system}"
+        );
+    }
     assert!(
         requests[1]["system"]
             .as_str()

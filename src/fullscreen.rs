@@ -343,6 +343,15 @@ impl FullscreenState {
         self.transcript_bytes
     }
 
+    pub(crate) fn transcript_rows(
+        &self,
+    ) -> impl Iterator<Item = (&str, Option<&TranscriptAction>)> {
+        self.lines
+            .iter()
+            .chain(self.streaming.iter())
+            .map(|line| (line.text.as_str(), line.action.as_ref()))
+    }
+
     pub fn dropped_lines(&self) -> usize {
         self.dropped_lines
     }

@@ -3,7 +3,12 @@
 // keep this CLI/HOME integration check on platforms where HOME is authoritative.
 #![cfg(not(windows))]
 
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+};
 
 use serde_json::Value;
 
@@ -42,6 +47,41 @@ fn assert_success(output: &std::process::Output) {
         "stdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn interactive_plugin_lifecycle_activates_and_removes_commands_without_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let source = workspace.path().join("local package");
+    write_plugin(&source, "1.0.0", "fixture command");
+    let mut child = plugin_command(home.path())
+        .args(["--no-session-persistence", "--settings", "{}"])
+        .env("HARNESS_BASE_URL", "http://127.0.0.1:9")
+        .env("HARNESS_API_PATH", "/v1/messages")
+        .current_dir(workspace.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write!(child.stdin.take().unwrap(), "/plugin install 'local package'\n/help\n/plugin list\n/plugin uninstall cli-lifecycle\n/plugin list\n/exit\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_success(&output);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Installed cli-lifecycle 1.0.0"), "{text}");
+    assert!(text.contains("Reloaded: 1 plugin"), "{text}");
+    assert!(text.contains("cli-lifecycle:check"), "{text}");
+    assert!(text.contains("Uninstalled cli-lifecycle"), "{text}");
+    assert!(text.contains("Reloaded: 0 plugins"), "{text}");
+    assert!(
+        open_agent_harness::plugin_manager::PluginManager::new(
+            home.path().join(".open-agent-harness/plugins")
+        )
+        .list()
+        .unwrap()
+        .is_empty()
     );
 }
 

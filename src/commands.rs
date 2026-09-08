@@ -289,7 +289,7 @@ pub enum CommandOutcome {
     ShowMemory,
     ManageMcp(String),
     ShowSandbox,
-    ShowPlugins,
+    ShowPlugins(String),
     ReloadPlugins,
     Submit(String),
     NotCommand,
@@ -382,7 +382,7 @@ pub fn handle(input: &str, engine: &mut QueryEngine) -> CommandOutcome {
         "/memory" => CommandOutcome::ShowMemory,
         "/mcp" => CommandOutcome::ManageMcp(argument.to_owned()),
         "/sandbox" => CommandOutcome::ShowSandbox,
-        "/plugin" => CommandOutcome::ShowPlugins,
+        "/plugin" => CommandOutcome::ShowPlugins(argument.to_owned()),
         "/reload-plugins" => CommandOutcome::ReloadPlugins,
         "/help" => CommandOutcome::ShowHelp,
         _ => {

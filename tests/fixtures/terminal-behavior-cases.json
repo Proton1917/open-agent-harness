@@ -1,0 +1,608 @@
+[
+  {
+    "name": "help-and-double-interrupt",
+    "steps": [
+      {
+        "expect": {
+          "reference": "custom API key"
+        }
+      },
+      {
+        "send": {
+          "reference": "\u001b[A\r"
+        }
+      },
+      {
+        "expect": {
+          "both": "? for shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "?"
+        },
+        "expect": {
+          "candidate": "Keyboard shortcuts",
+          "reference": "shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b"
+        },
+        "pause_ms": 300
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        },
+        "expect": {
+          "candidate": "Press Ctrl-C again",
+          "reference": "again to exit"
+        },
+        "pause_ms": 100
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        }
+      }
+    ],
+    "exit": true
+  },
+  {
+    "name": "custom-answer",
+    "responses": [
+      [
+        {
+          "type": "tool_use",
+          "id": "question-fixture",
+          "name": "AskUserQuestion",
+          "input": {
+            "questions": [
+              {
+                "question": "Which output should be used?",
+                "header": "Output",
+                "options": [
+                  {
+                    "label": "First",
+                    "description": "first choice"
+                  },
+                  {
+                    "label": "Second",
+                    "description": "second choice"
+                  }
+                ],
+                "multiSelect": false
+              }
+            ]
+          }
+        }
+      ],
+      [
+        {
+          "type": "text",
+          "text": "CUSTOM_ANSWER_DONE"
+        }
+      ]
+    ],
+    "steps": [
+      {
+        "expect": {
+          "reference": "custom API key"
+        }
+      },
+      {
+        "send": {
+          "reference": "\u001b[A\r"
+        }
+      },
+      {
+        "expect": {
+          "both": "? for shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "ask for output\r"
+        },
+        "expect": {
+          "both": "Which output should be used?"
+        },
+        "pause_ms": 350
+      },
+      {
+        "send": {
+          "both": "3"
+        },
+        "pause_ms": 150
+      },
+      {
+        "send": {
+          "both": "custom fixture text"
+        },
+        "pause_ms": 350
+      },
+      {
+        "send": {
+          "both": "\r"
+        },
+        "pause_ms": 350
+      },
+      {
+        "send": {
+          "reference": "\r"
+        },
+        "expect": {
+          "both": "CUSTOM_ANSWER_DONE"
+        },
+        "pause_ms": 400
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        },
+        "pause_ms": 100
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        }
+      }
+    ],
+    "request_contains": [
+      "custom fixture text"
+    ],
+    "exit": true
+  },
+  {
+    "name": "permission-mode-cycle",
+    "steps": [
+      {
+        "expect": {
+          "reference": "custom API key"
+        }
+      },
+      {
+        "send": {
+          "reference": "\u001b[A\r"
+        }
+      },
+      {
+        "expect": {
+          "both": "? for shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b[Z"
+        },
+        "expect": {
+          "candidate": "accept edits mode",
+          "reference": "accept edits on"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b[Z"
+        },
+        "expect": {
+          "candidate": "plan mode",
+          "reference": "plan mode on"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b[Z"
+        },
+        "expect": {
+          "candidate": "default mode",
+          "reference": "? for shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        },
+        "pause_ms": 100
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        }
+      }
+    ],
+    "exit": true
+  },
+  {
+    "name": "custom-multiselect",
+    "responses": [
+      [
+        {
+          "type": "tool_use",
+          "id": "question-fixture",
+          "name": "AskUserQuestion",
+          "input": {
+            "questions": [
+              {
+                "question": "Which output should be used?",
+                "header": "Output",
+                "options": [
+                  {
+                    "label": "First",
+                    "description": "first choice"
+                  },
+                  {
+                    "label": "Second",
+                    "description": "second choice"
+                  }
+                ],
+                "multiSelect": true
+              }
+            ]
+          }
+        }
+      ],
+      [
+        {
+          "type": "text",
+          "text": "MULTI_ANSWER_DONE"
+        }
+      ]
+    ],
+    "steps": [
+      {
+        "expect": {
+          "reference": "custom API key"
+        }
+      },
+      {
+        "send": {
+          "reference": "\u001b[A\r"
+        }
+      },
+      {
+        "expect": {
+          "both": "? for shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "ask for output\r"
+        },
+        "expect": {
+          "both": "Which output should be used?"
+        },
+        "pause_ms": 400
+      },
+      {
+        "send": {
+          "both": " "
+        },
+        "pause_ms": 150
+      },
+      {
+        "send": {
+          "both": "\u001b[B"
+        },
+        "expect": {
+          "both": "❯ 2."
+        },
+        "pause_ms": 200
+      },
+      {
+        "send": {
+          "both": "\u001b[B"
+        },
+        "expect": {
+          "both": "❯ 3."
+        },
+        "pause_ms": 300
+      },
+      {
+        "send": {
+          "both": "custom multi text"
+        },
+        "pause_ms": 500
+      },
+      {
+        "send": {
+          "both": "\u001b[B\r"
+        },
+        "pause_ms": 350
+      },
+      {
+        "send": {
+          "reference": "\r"
+        },
+        "expect": {
+          "both": "MULTI_ANSWER_DONE"
+        },
+        "pause_ms": 400
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        },
+        "pause_ms": 100
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        }
+      }
+    ],
+    "request_contains": [
+      "First",
+      "custom multi text"
+    ],
+    "exit": true
+  },
+  {
+    "name": "rewind-cancel-keeps-history",
+    "responses": [
+      [
+        {
+          "type": "text",
+          "text": "REWIND_FIRST_DONE"
+        }
+      ],
+      [
+        {
+          "type": "text",
+          "text": "REWIND_NEXT_DONE"
+        }
+      ]
+    ],
+    "steps": [
+      {
+        "expect": {
+          "reference": "custom API key"
+        }
+      },
+      {
+        "send": {
+          "reference": "\u001b[A\r"
+        }
+      },
+      {
+        "expect": {
+          "both": "? for shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "remember rewind fixture\r"
+        },
+        "expect": {
+          "both": "REWIND_FIRST_DONE"
+        },
+        "pause_ms": 400
+      },
+      {
+        "send": {
+          "both": "\u001b"
+        },
+        "pause_ms": 120
+      },
+      {
+        "send": {
+          "both": "\u001b"
+        },
+        "expect": {
+          "candidate": "Restore conversation",
+          "reference": "Rewind"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b"
+        },
+        "pause_ms": 250
+      },
+      {
+        "send": {
+          "both": "continue rewind fixture\r"
+        },
+        "expect": {
+          "both": "REWIND_NEXT_DONE"
+        },
+        "pause_ms": 400
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        },
+        "pause_ms": 100
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        }
+      }
+    ],
+    "request_contains": [
+      "remember rewind fixture",
+      "continue rewind fixture"
+    ],
+    "exit": true
+  },
+  {
+    "name": "interrupt-tool-and-continue",
+    "responses": [
+      [
+        {
+          "type": "tool_use",
+          "id": "cancel-tool-fixture",
+          "name": "Bash",
+          "input": {
+            "command": "sleep 10",
+            "description": "Wait in the isolated fixture"
+          }
+        }
+      ],
+      [
+        {
+          "type": "text",
+          "text": "INTERRUPT_CONTINUATION_DONE"
+        }
+      ]
+    ],
+    "steps": [
+      {
+        "expect": {
+          "reference": "custom API key"
+        }
+      },
+      {
+        "send": {
+          "reference": "\u001b[A\r"
+        }
+      },
+      {
+        "expect": {
+          "both": "? for shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "run the cancellable fixture\r"
+        },
+        "expect": {
+          "both": "sleep 10"
+        }
+      },
+      {
+        "pause_ms": 500
+      },
+      {
+        "send": {
+          "both": "\u001b"
+        },
+        "expect": {
+          "both": "Interrupted"
+        },
+        "pause_ms": 500
+      },
+      {
+        "send": {
+          "both": "continue after the cancellation\r"
+        },
+        "expect": {
+          "both": "INTERRUPT_CONTINUATION_DONE"
+        },
+        "pause_ms": 400
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        },
+        "pause_ms": 100
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        }
+      }
+    ],
+    "request_contains": [
+      "run the cancellable fixture",
+      "continue after the cancellation"
+    ],
+    "exit": true
+  },
+  {
+    "name": "expand-tool-output-and-return",
+    "responses": [
+      [
+        {
+          "type": "tool_use",
+          "id": "expanded-tool-fixture",
+          "name": "Bash",
+          "input": {
+            "command": "printf 'display line 00\\ndisplay line 01\\ndisplay line 02\\ndisplay line 03\\ndisplay line 04\\ndisplay line 05\\ndisplay line 06\\ndisplay line 07\\ndisplay line 08\\ndisplay line 09\\ndisplay line 10\\ndisplay line 11\\ndisplay line 12\\ndisplay line 13\\ndisplay line 14\\ndisplay line 15\\ndisplay line 16\\ndisplay line 17\\ndisplay line 18\\ndisplay line 19\\nFULL_TOOL_TAIL\\n'",
+            "description": "Display fixture lines"
+          }
+        }
+      ],
+      [
+        {
+          "type": "text",
+          "text": "TOOL_DISPLAY_DONE"
+        }
+      ],
+      [
+        {
+          "type": "text",
+          "text": "TRANSCRIPT_RETURN_DONE"
+        }
+      ]
+    ],
+    "steps": [
+      {
+        "expect": {
+          "reference": "custom API key"
+        }
+      },
+      {
+        "send": {
+          "reference": "\u001b[A\r"
+        }
+      },
+      {
+        "expect": {
+          "both": "? for shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "show the output fixture\r"
+        },
+        "expect": {
+          "both": "TOOL_DISPLAY_DONE"
+        },
+        "pause_ms": 400
+      },
+      {
+        "send": {
+          "both": "\u000f"
+        },
+        "expect": {
+          "both": "FULL_TOOL_TAIL"
+        },
+        "pause_ms": 200
+      },
+      {
+        "send": {
+          "both": "\u000f"
+        },
+        "pause_ms": 400
+      },
+      {
+        "send": {
+          "both": "continue after viewing\r"
+        },
+        "expect": {
+          "both": "TRANSCRIPT_RETURN_DONE"
+        },
+        "pause_ms": 400
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        },
+        "pause_ms": 100
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        }
+      }
+    ],
+    "request_contains": [
+      "FULL_TOOL_TAIL",
+      "continue after viewing"
+    ],
+    "exit": true
+  }
+]

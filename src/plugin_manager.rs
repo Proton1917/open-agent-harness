@@ -1024,6 +1024,71 @@ impl SourceSpec {
     }
 }
 
+/// Parse the same lifecycle command as the CLI without invoking a shell.
+pub fn parse_slash_plugin_command(argument: &str, cwd: &Path) -> Result<PluginCommand> {
+    use clap::Parser;
+    if argument.len() > 16 * 1024 || argument.chars().any(char::is_control) {
+        bail!("plugin command is too long or contains control characters")
+    }
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut started = false;
+    for character in argument.chars() {
+        if let Some(delimiter) = quote {
+            if character == delimiter {
+                quote = None;
+            } else {
+                word.push(character);
+            }
+        } else if matches!(character, '\'' | '"') {
+            quote = Some(character);
+            started = true;
+        } else if character.is_whitespace() {
+            if started {
+                words.push(std::mem::take(&mut word));
+                started = false;
+            }
+        } else {
+            word.push(character);
+            started = true;
+        }
+        if words.len() > 32 {
+            bail!("too many plugin arguments")
+        }
+    }
+    if quote.is_some() {
+        bail!("plugin command has an unclosed quote")
+    }
+    if started {
+        words.push(word);
+    }
+    if words.is_empty() {
+        words.push("list".to_owned());
+    }
+    let parsed = crate::cli::Cli::try_parse_from(
+        ["open-agent-harness".to_owned(), "plugin".to_owned()]
+            .into_iter()
+            .chain(words),
+    )?;
+    let Some(crate::cli::HarnessCommand::Plugin { mut command }) = parsed.command else {
+        bail!("invalid plugin command")
+    };
+    let source = match &mut command {
+        PluginCommand::Validate { source, .. } | PluginCommand::Install { source, .. } => {
+            Some(source)
+        }
+        PluginCommand::Update { source, .. } => source.as_mut(),
+        _ => None,
+    };
+    if let Some(source) = source {
+        if !source.contains("://") && !Path::new(source).is_absolute() {
+            *source = cwd.join(&*source).to_string_lossy().into_owned();
+        }
+    }
+    Ok(command)
+}
+
 pub async fn run_plugin_command(command: PluginCommand) -> Result<()> {
     let manager = PluginManager::user_default()?;
     match command {
@@ -2233,6 +2298,22 @@ mod tests {
 
     use super::*;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn slash_lifecycle_uses_cli_validation_and_cwd_without_shell_expansion() {
+        let temp = tempfile::tempdir().unwrap();
+        let command = parse_slash_plugin_command("install 'local package'", temp.path()).unwrap();
+        let PluginCommand::Install { source, .. } = command else {
+            panic!("expected install")
+        };
+        assert_eq!(Path::new(&source), temp.path().join("local package"));
+        assert!(parse_slash_plugin_command("install 'unclosed", temp.path()).is_err());
+        assert!(parse_slash_plugin_command("marketplace add example", temp.path()).is_err());
+        assert!(matches!(
+            parse_slash_plugin_command("", temp.path()).unwrap(),
+            PluginCommand::List { .. }
+        ));
+    }
 
     fn write_plugin(root: &Path, id: &str, version: &str, marker: &str) {
         fs::create_dir_all(root.join("commands")).unwrap();

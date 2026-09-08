@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Made advertised terminal interactions executable: shortcut help, timed double-Escape rewind, double interrupt/EOF exit, immediate user permission-mode transitions, and expanded retained tool output in both active and idle transcript viewers. Tool-display caches are bounded.
+- Fixed AskUserQuestion custom answers with a bounded editable picker, explicit multi-select submission, quoted answer serialization, and cancel/continue coverage. Corrected `/diff` to show forward changes while keeping rewind previews in the restoration direction.
+- Added provider-neutral runtime model identity per request and configurable, bounded Skill sources with opt-in symlinks, collision diagnostics, index/body separation, and add/edit/remove refresh. Source configuration is shared by the terminal and MCP server.
+- Replaced hook/plugin status placeholders with actual hook rule inspection and the existing local plugin lifecycle, including automatic interactive reload after successful changes.
+- Added an opt-in black-box PTY comparison runner with external reference launch configuration and local mock model responses; ordinary regression tests include request payloads, permission effects, real tool output expansion, cancellation, and source refresh.
+
 - Fixed continuation after an interrupted tool batch: repaired tool results stay in their own user message, while interruption notices and subsequent user text remain separate. Final normalization preserves that boundary and all three protocol encoders keep their strict validation.
 - Kept the active conversation visible in `/resume`, anchored discovery to its saved launch directory after shell cwd changes, and restored each selected session's cwd. Invalid selectors, corrupt transcripts, missing saved directories, and rejected branch titles now return to the current conversation; worktree restoration is prepared before committing the switch, supports repeated restoration, and preserves existing checkouts. Forks validate source metadata before creating a destination, and clear/resume/branch/rewind reset stale display usage and streaming state.
 - Show live elapsed time and estimated output tokens during ordinary short turns, preserve the count when progress labels are long, and use blue progress text in inline/fullscreen views. The PTY regression checks the live count and color before final provider usage arrives.

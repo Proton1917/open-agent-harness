@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use regex::Regex;
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 const MAX_SKILL_BYTES: u64 = 192 * 1024;
@@ -21,6 +22,9 @@ const MAX_SKILL_ARGUMENT_NAMES: usize = 32;
 const MAX_SKILL_ALLOWED_TOOLS: usize = 64;
 const MAX_SKILL_HOOK_BYTES: usize = 64 * 1024;
 const MAX_SKILL_DIRECTORY_ENTRIES: usize = 512;
+const MAX_SKILL_SOURCES: usize = 32;
+const MAX_SKILL_SOURCE_DEPTH: usize = 16;
+const MAX_SKILL_LOAD_ISSUES: usize = 64;
 const SKILL_SUBMISSION_PREFIX: &str = "\u{1e}open-agent-harness-skill:";
 
 #[cfg(windows)]
@@ -88,6 +92,74 @@ pub enum SkillTrust {
 #[derive(Debug, Clone, Default)]
 pub struct SkillCatalog {
     entries: BTreeMap<String, SkillDefinition>,
+    issues: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SkillSource {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub follow_symlinks: bool,
+    #[serde(default = "default_skill_source_depth")]
+    pub max_depth: usize,
+}
+
+fn default_skill_source_depth() -> usize {
+    4
+}
+
+impl SkillSource {
+    pub fn validate(&self) -> Result<()> {
+        if !self.path.is_absolute()
+            || self.path.as_os_str().len() > 4096
+            || self.path.to_string_lossy().chars().any(char::is_control)
+        {
+            bail!("skill source path 必须是有界的绝对路径或 ~/ 路径")
+        }
+        crate::tools::reject_windows_network_or_device_path(&self.path.to_string_lossy())?;
+        if self.max_depth > MAX_SKILL_SOURCE_DEPTH {
+            bail!("skill source maxDepth 超过 {MAX_SKILL_SOURCE_DEPTH}")
+        }
+        Ok(())
+    }
+}
+
+pub fn parse_skill_sources(value: Option<&Value>) -> Result<Vec<SkillSource>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let values = value.as_array().context("skillSources 必须是 array")?;
+    if values.len() > MAX_SKILL_SOURCES {
+        bail!("skillSources 超过 {MAX_SKILL_SOURCES} 项限制")
+    }
+    let mut sources = Vec::new();
+    for value in values {
+        let mut source = if let Some(path) = value.as_str() {
+            SkillSource {
+                path: PathBuf::from(path),
+                follow_symlinks: false,
+                max_depth: default_skill_source_depth(),
+            }
+        } else {
+            serde_json::from_value::<SkillSource>(value.clone())
+                .context("skillSources entry 无效")?
+        };
+        if let Some(relative) = source
+            .path
+            .to_str()
+            .and_then(|path| path.strip_prefix("~/"))
+        {
+            source.path = dirs::home_dir()
+                .context("无法解析 skill source 的用户目录")?
+                .join(relative);
+        }
+        source.validate()?;
+        if !sources.contains(&source) {
+            sources.push(source);
+        }
+    }
+    Ok(sources)
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +197,20 @@ pub struct SkillInvocation {
 }
 
 impl SkillCatalog {
+    pub fn issues(&self) -> &[String] {
+        &self.issues
+    }
+
+    fn issue(&mut self, path: &Path, error: impl std::fmt::Display) {
+        if self.issues.len() < MAX_SKILL_LOAD_ISSUES {
+            self.issues.push(
+                format!("{}: {error}", path.display())
+                    .chars()
+                    .take(1024)
+                    .collect(),
+            );
+        }
+    }
     pub fn get(&self, name: &str) -> Option<&SkillDefinition> {
         self.entries.get(name)
     }
@@ -188,6 +274,9 @@ impl SkillCatalog {
             }
             self.entries.insert(name, skill);
         }
+        let remaining = MAX_SKILL_LOAD_ISSUES.saturating_sub(self.issues.len());
+        self.issues
+            .extend(incoming.issues.into_iter().take(remaining));
         Ok(())
     }
 
@@ -326,6 +415,214 @@ pub fn discover_skills(cwd: &Path, bare: bool) -> Result<SkillCatalog> {
         )
     }));
     discover_from_roots(&roots)
+}
+
+/// Explicit trusted sources may be files, single packages, or nested
+/// collections. Native user skills override imported names; project skills
+/// cannot shadow trusted sources.
+pub fn discover_skills_with_sources(
+    cwd: &Path,
+    bare: bool,
+    sources: &[SkillSource],
+) -> Result<SkillCatalog> {
+    if bare {
+        return Ok(SkillCatalog::default());
+    }
+    let (files, issues) = skill_source_files_with_issues(sources)?;
+    let mut catalog = SkillCatalog {
+        entries: BTreeMap::new(),
+        issues,
+    };
+    for (path, scope) in files {
+        match load_skill_definition(&path, &scope, SkillTrust::Trusted) {
+            Ok(skill) => {
+                if catalog.entries.contains_key(&skill.name) {
+                    catalog.issue(
+                        &path,
+                        format!(
+                            "duplicate skill name {}; the earlier configured source wins",
+                            skill.name
+                        ),
+                    );
+                } else {
+                    insert_skill(&mut catalog, skill)?;
+                }
+            }
+            Err(error) => catalog.issue(&path, error),
+        }
+    }
+    for (_, skill) in discover_skills(cwd, false)?.entries {
+        insert_skill(&mut catalog, skill)?;
+    }
+    Ok(catalog)
+}
+
+pub(crate) fn skill_source_files(sources: &[SkillSource]) -> Result<Vec<PathBuf>> {
+    Ok(skill_source_files_with_issues(sources)?
+        .0
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect())
+}
+
+type SkillSourceScan = (Vec<(PathBuf, PathBuf)>, Vec<String>);
+
+fn skill_source_files_with_issues(sources: &[SkillSource]) -> Result<SkillSourceScan> {
+    if sources.len() > MAX_SKILL_SOURCES {
+        bail!("skillSources 超过 {MAX_SKILL_SOURCES} 项限制")
+    }
+    let mut files = Vec::new();
+    let mut seen_files = BTreeSet::new();
+    let mut issues = SkillCatalog::default();
+    for source in sources {
+        source.validate()?;
+        let root = match fs::canonicalize(&source.path) {
+            Ok(root) => root,
+            Err(error) => {
+                issues.issue(&source.path, error);
+                continue;
+            }
+        };
+        crate::tools::reject_windows_network_or_device_resolved_path(&root)?;
+        let scope = if root.is_dir() {
+            root.clone()
+        } else {
+            root.parent().context("skill source 缺少父目录")?.to_owned()
+        };
+        let mut pending = vec![(root, scope, 0usize)];
+        let mut visited = BTreeSet::new();
+        let mut entries = 0usize;
+        while let Some((path, scope, depth)) = pending.pop() {
+            entries += 1;
+            if entries > MAX_SKILL_DIRECTORY_ENTRIES {
+                bail!("skill source 扫描超过 {MAX_SKILL_DIRECTORY_ENTRIES} 个 entry")
+            }
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    issues.issue(&path, error);
+                    continue;
+                }
+            };
+            if metadata.file_type().is_symlink() {
+                if source.follow_symlinks {
+                    match fs::canonicalize(&path) {
+                        Ok(target) => {
+                            crate::tools::reject_windows_network_or_device_resolved_path(&target)?;
+                            let target_scope = if target.is_dir() {
+                                target.clone()
+                            } else {
+                                target
+                                    .parent()
+                                    .context("linked skill 缺少父目录")?
+                                    .to_owned()
+                            };
+                            pending.push((target, target_scope, depth));
+                        }
+                        Err(error) => issues.issue(&path, error),
+                    }
+                }
+                continue;
+            }
+            if metadata.is_file() {
+                if seen_files.insert(path.clone()) {
+                    files.push((path, scope));
+                }
+                if files.len() > MAX_SKILLS {
+                    bail!("skill sources 超过 {MAX_SKILLS} 个文件限制")
+                }
+                continue;
+            }
+            if !metadata.is_dir() {
+                issues.issue(&path, "skill source 必须是普通文件或目录");
+                continue;
+            }
+            if !visited.insert(path.clone()) {
+                continue;
+            }
+            let skill = path.join("SKILL.md");
+            if fs::symlink_metadata(&skill).is_ok() {
+                pending.push((skill, scope, depth));
+                continue;
+            }
+            if depth >= source.max_depth {
+                continue;
+            }
+            let children = match fs::read_dir(&path) {
+                Ok(children) => children,
+                Err(error) => {
+                    issues.issue(&path, error);
+                    continue;
+                }
+            };
+            let mut directories = Vec::new();
+            for child in children {
+                entries += 1;
+                if entries > MAX_SKILL_DIRECTORY_ENTRIES {
+                    bail!("skill source 扫描超过 {MAX_SKILL_DIRECTORY_ENTRIES} 个 entry")
+                }
+                let child = child?;
+                if matches!(child.file_name().to_str(), Some(".git" | ".hg" | ".svn")) {
+                    continue;
+                }
+                let kind = child.file_type()?;
+                if kind.is_dir() || (kind.is_symlink() && source.follow_symlinks) {
+                    directories.push(child.path());
+                }
+            }
+            directories.sort();
+            for child in directories.into_iter().rev() {
+                pending.push((child, scope.clone(), depth + 1));
+            }
+        }
+    }
+    Ok((files, issues.issues))
+}
+
+fn insert_skill(catalog: &mut SkillCatalog, skill: SkillDefinition) -> Result<()> {
+    if catalog.entries.get(&skill.name).is_some_and(|existing| {
+        existing.trust == SkillTrust::Trusted && skill.trust == SkillTrust::Project
+    }) {
+        return Ok(());
+    }
+    catalog.entries.insert(skill.name.clone(), skill);
+    if catalog.len() > MAX_SKILLS {
+        bail!("skill 数量超过 {MAX_SKILLS} 个限制")
+    }
+    Ok(())
+}
+
+fn load_skill_definition(path: &Path, scope: &Path, trust: SkillTrust) -> Result<SkillDefinition> {
+    let (canonical, bytes) = read_confined_skill(path, scope)?;
+    let content = String::from_utf8(bytes).context("skill 不是有效 UTF-8")?;
+    let fallback = if canonical.file_name().is_some_and(|name| name == "SKILL.md") {
+        canonical.parent().and_then(Path::file_name)
+    } else {
+        canonical.file_stem()
+    }
+    .and_then(|name| name.to_str())
+    .context("skill 文件名不是有效 UTF-8")?;
+    let parsed = parse_frontmatter(
+        content.strip_prefix('\u{feff}').unwrap_or(&content),
+        fallback,
+    )?;
+    Ok(SkillDefinition {
+        name: parsed.name,
+        description: parsed.description,
+        path: canonical,
+        content,
+        prompt: parsed.prompt,
+        allowed_tools: parsed.allowed_tools,
+        argument_hint: parsed.argument_hint,
+        argument_names: parsed.argument_names,
+        model: parsed.model,
+        disable_model_invocation: parsed.disable_model_invocation,
+        user_invocable: parsed.user_invocable,
+        hooks: parsed.hooks,
+        execution_context: parsed.execution_context,
+        agent: parsed.agent,
+        trust,
+    })
 }
 
 pub fn render_skill_index(catalog: &SkillCatalog) -> String {
@@ -1295,6 +1592,78 @@ fn validate_skill_name(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_source_validation_bom_precedence_and_invalid_entries() {
+        assert!(parse_skill_sources(Some(&serde_json::json!(["relative/path"]))).is_err());
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap();
+        assert!(
+            parse_skill_sources(Some(&serde_json::json!([{"path": path, "maxDepth": 17}])))
+                .is_err()
+        );
+        assert!(
+            parse_skill_sources(Some(&serde_json::json!([{"path": path, "unknown": true}])))
+                .is_err()
+        );
+        let file = path.join("individual.md");
+        fs::write(&file, "\u{feff}---\nname: source-bom-fixture\ndescription: portable source\nlicense: MIT\nmetadata:\n  author: fixture\n---\nworkflow body").unwrap();
+        let source = SkillSource {
+            path: file,
+            follow_symlinks: false,
+            max_depth: 4,
+        };
+        let catalog = discover_skills_with_sources(
+            &path,
+            false,
+            &[
+                source.clone(),
+                SkillSource {
+                    path: path.join("missing"),
+                    ..source.clone()
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            catalog.get("source-bom-fixture").unwrap().prompt.trim(),
+            "workflow body"
+        );
+        assert_eq!(catalog.issues().len(), 1);
+        assert!(
+            discover_skills_with_sources(&path, true, &[source])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn configured_sources_only_follow_opted_in_links_and_stop_cycles() {
+        use std::os::unix::fs::symlink;
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let package = target.path().join("package");
+        fs::create_dir(&package).unwrap();
+        fs::write(
+            package.join("SKILL.md"),
+            "---\nname: linked-source-fixture\ndescription: shared source\n---\nbody",
+        )
+        .unwrap();
+        symlink(target.path(), source.path().join("collection")).unwrap();
+        symlink(source.path(), target.path().join("cycle")).unwrap();
+        let mut config = SkillSource {
+            path: source.path().canonicalize().unwrap(),
+            follow_symlinks: false,
+            max_depth: 4,
+        };
+        assert!(skill_source_files(&[config.clone()]).unwrap().is_empty());
+        config.follow_symlinks = true;
+        assert_eq!(
+            skill_source_files(&[config]).unwrap(),
+            vec![package.join("SKILL.md").canonicalize().unwrap()]
+        );
+    }
 
     #[test]
     fn nearer_skill_roots_override_broader_roots() {

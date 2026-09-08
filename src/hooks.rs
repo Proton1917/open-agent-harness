@@ -621,6 +621,37 @@ impl HookRunner {
         self.events.is_empty() && self.additional.iter().all(|runner| runner.is_empty())
     }
 
+    /// Bounded inspection of executable behavior without exposing command
+    /// arguments, input payloads, or credentials from trusted configuration.
+    pub fn descriptions(&self) -> Vec<Value> {
+        let mut rows = Vec::new();
+        for event in SUPPORTED_EVENTS {
+            if let Some(rules) = self.events.get(*event) {
+                for rule in rules {
+                    let matcher = match &rule.matcher {
+                        HookMatcher::All => "*".to_owned(),
+                        HookMatcher::Patterns(patterns) => patterns
+                            .iter()
+                            .map(|pattern| pattern.glob().glob())
+                            .collect::<Vec<_>>()
+                            .join(" | "),
+                    };
+                    let actions = rule.actions.iter().map(|action| match action.as_ref() {
+                        HookAction::Command(command) => json!({"type":"command", "timeoutMs":command.timeout.as_millis(), "async":command.asynchronous, "once":command.once}),
+                        HookAction::McpTool(tool) => json!({"type":"mcp_tool", "server":tool.server, "tool":tool.tool, "timeoutMs":tool.timeout.as_millis(), "async":tool.asynchronous, "once":tool.once}),
+                        HookAction::SdkCallback(callback) => json!({"type":"callback", "timeoutMs":callback.timeout.as_millis()}),
+                    }).collect::<Vec<_>>();
+                    rows.push(json!({"event":event,"matcher":matcher,"actions":actions}));
+                }
+            }
+        }
+        for runner in &self.additional {
+            rows.extend(runner.descriptions());
+        }
+        rows.truncate(MAX_RULES);
+        rows
+    }
+
     pub fn has_event(&self, event: &str) -> bool {
         self.events
             .get(event)

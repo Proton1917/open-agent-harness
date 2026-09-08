@@ -2295,8 +2295,12 @@ fn render_custom_agent_context(
                 format!("custom agent {} 引用未知 skill {name}", definition.name)
             })?;
             rendered.push_str(&format!(
-                "\n<local-skill name=\"{}\">\n{}\n</local-skill>",
-                skill.name, skill.content
+                "\n<local-skill name=\"{}\" base={}>\n{}\n</local-skill>",
+                skill.name,
+                serde_json::to_string(
+                    &context.display_path(skill.path.parent().unwrap_or(&skill.path))
+                )?,
+                skill.prompt
             ));
             if rendered.len().saturating_sub(start) > MAX_CUSTOM_SKILL_CONTEXT_BYTES {
                 bail!(

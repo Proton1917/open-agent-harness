@@ -61,7 +61,10 @@ use crate::{
         InstructionFile, discover_agent_instructions, discover_nested_agent_instructions,
         render_agent_instructions,
     },
-    skills::{SkillCatalog, SkillDefinition, discover_skills, render_skill_index},
+    skills::{
+        SkillCatalog, SkillDefinition, SkillSource, discover_skills_with_sources,
+        render_skill_index,
+    },
 };
 
 pub type WorkspaceStateRecorder = Arc<dyn Fn(&Path, &Path) -> Result<()> + Send + Sync>;
@@ -183,6 +186,7 @@ const MAX_EXTERNAL_WATCH_CONTEXT_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum ExternalWatchSpec {
+    Skills(SkillSource),
     Exact(PathBuf),
     Tree(PathBuf),
     Glob { root: PathBuf, pattern: String },
@@ -338,6 +342,7 @@ pub struct ToolContext {
     pub todos: Arc<Mutex<Vec<TodoItem>>>,
     skills: Arc<RwLock<SkillCatalog>>,
     extension_skills: Arc<RwLock<SkillCatalog>>,
+    skill_sources: Arc<RwLock<Vec<SkillSource>>>,
     pub task_store_lock: Arc<Mutex<()>>,
     task_store_path: Arc<RwLock<PathBuf>>,
     agent_runtime: Arc<OnceLock<Arc<AgentRuntime>>>,
@@ -557,6 +562,7 @@ impl ToolContext {
             todos: Arc::new(Mutex::new(Vec::new())),
             skills: Arc::new(RwLock::new(SkillCatalog::default())),
             extension_skills: Arc::new(RwLock::new(SkillCatalog::default())),
+            skill_sources: Arc::new(RwLock::new(Vec::new())),
             task_store_lock: Arc::new(Mutex::new(())),
             task_store_path: Arc::new(RwLock::new(task_store_path)),
             agent_runtime: Arc::new(OnceLock::new()),
@@ -1902,6 +1908,53 @@ impl ToolContext {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = skills;
     }
 
+    pub fn set_terminal_permission_mode(&self, next: PermissionMode) -> Result<PermissionMode> {
+        if self.agent_depth != 0 {
+            bail!("Only the root terminal can change its permission mode")
+        }
+        self.permissions.set_terminal_user_mode(next)
+    }
+
+    pub fn set_skill_sources(&self, sources: Vec<SkillSource>) -> Result<()> {
+        for source in &sources {
+            source.validate()?;
+        }
+        if sources.len() > 32 {
+            bail!("skillSources 超过 32 项限制")
+        }
+        *self
+            .skill_sources
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = sources;
+        Ok(())
+    }
+
+    /// Validate discovery and refresh hooks before publishing a new source
+    /// configuration. A rejected reload keeps the active catalog usable.
+    pub async fn reload_skill_configuration(
+        &self,
+        sources: Vec<SkillSource>,
+        extension: SkillCatalog,
+    ) -> Result<()> {
+        let _refresh_guard = self.workspace_context_refresh_lock.lock().await;
+        let mut preview = self.clone();
+        preview.skill_sources = Arc::new(RwLock::new(Vec::new()));
+        preview.extension_skills = Arc::new(RwLock::new(extension.clone()));
+        preview.set_skill_sources(sources.clone())?;
+        let candidate = preview
+            .prepare_workspace_hot_refresh(&self.workspace_context_full_refresh_paths())
+            .await?;
+        if let Some(candidate) = &candidate {
+            preview.run_workspace_hot_refresh_hooks(candidate).await?;
+        }
+        self.set_skill_sources(sources)?;
+        self.set_extension_skills(extension);
+        if let Some(candidate) = candidate {
+            self.commit_workspace_hot_refresh(candidate);
+        }
+        Ok(())
+    }
+
     pub fn set_extension_skills(&self, skills: SkillCatalog) {
         *self
             .extension_skills
@@ -2041,6 +2094,11 @@ impl ToolContext {
             .collect::<HashSet<_>>();
         let skill_cwd = cwd.to_owned();
         let bare = self.bare;
+        let sources = self
+            .skill_sources
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let mut containing_roots = self
             .trusted_roots()
             .into_iter()
@@ -2063,7 +2121,7 @@ impl ToolContext {
             }
         }
         let (mut skills, workspace_deny) = tokio::task::spawn_blocking(move || {
-            let skills = discover_skills(&skill_cwd, bare)?;
+            let skills = discover_skills_with_sources(&skill_cwd, bare, &sources)?;
             let mut deny = Vec::new();
             for directory in deny_directories {
                 for rule in project_deny_rules(&directory, bare)? {
@@ -2212,17 +2270,35 @@ impl ToolContext {
         }
         let mut relevant = Vec::new();
         let mut seen = HashSet::new();
+        let known_skills = self
+            .skill_catalog()
+            .iter()
+            .map(|(_, skill)| skill.path.clone())
+            .collect::<HashSet<_>>();
+        let sources = self
+            .skill_sources
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         for path in changed_paths {
             let resolved = canonicalize_for_scope(path).with_context(|| {
                 format!("无法解析 workspace context 变更路径 {}", path.display())
             })?;
-            let Some(root) = self.root_for_resolved_path(&resolved) else {
-                continue;
+            let external_skill = known_skills.contains(path)
+                || known_skills.contains(&resolved)
+                || (!sources.is_empty()
+                    && (resolved.file_name().is_some_and(|name| name == "SKILL.md")
+                        || sources.iter().any(|source| source.path == resolved)));
+            let root = match self.root_for_resolved_path(&resolved) {
+                Some(root) => root,
+                None if external_skill => self.workspace_context_launch_cwd.clone(),
+                None => continue,
             };
             let is_instruction = resolved.file_name().is_some_and(|name| name == "AGENTS.md");
-            let is_skill = resolved
-                .strip_prefix(&root)
-                .is_ok_and(is_project_skill_path);
+            let is_skill = external_skill
+                || resolved
+                    .strip_prefix(&root)
+                    .is_ok_and(is_project_skill_path);
             if (is_instruction || is_skill) && seen.insert(resolved.clone()) {
                 relevant.push((resolved, root, is_instruction));
             }
@@ -2613,7 +2689,7 @@ impl ToolContext {
     /// Polls the bounded external watch set at a model-request boundary. The
     /// first scan and every changed watch set are baselines (`ignoreInitial`);
     /// later scans produce add/change/unlink events without a resident thread.
-    pub(crate) async fn poll_external_file_changes(&self) -> Result<Vec<String>> {
+    pub async fn poll_external_file_changes(&self) -> Result<Vec<String>> {
         if self.bare {
             return Ok(Vec::new());
         }
@@ -2757,6 +2833,14 @@ impl ToolContext {
             hook_specs.insert(external_watch_spec_from_pattern(path, &cwd, true)?);
         }
         let mut specs = hook_specs.clone();
+        let sources = self
+            .skill_sources
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        for source in &sources {
+            specs.insert(ExternalWatchSpec::Skills(source.clone()));
+        }
 
         if let Some(home) = dirs::home_dir() {
             specs.insert(ExternalWatchSpec::Exact(
@@ -2797,7 +2881,7 @@ impl ToolContext {
             specs.insert(ExternalWatchSpec::Exact(path.clone()));
         }
         for (_, skill) in self
-            .skills
+            .extension_skills
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
@@ -2908,6 +2992,7 @@ impl ToolContext {
                     .clone(),
             )),
             extension_skills: Arc::clone(&self.extension_skills),
+            skill_sources: Arc::clone(&self.skill_sources),
             task_store_lock: Arc::clone(&self.task_store_lock),
             task_store_path: Arc::new(RwLock::new(self.task_store_path())),
             agent_runtime: Arc::clone(&self.agent_runtime),
@@ -5672,6 +5757,17 @@ fn scan_external_watch_specs(
     let mut remaining_hash_bytes = MAX_EXTERNAL_WATCH_HASH_TOTAL_BYTES;
     for spec in specs {
         match spec {
+            ExternalWatchSpec::Skills(source) => {
+                for path in crate::skills::skill_source_files(std::slice::from_ref(source))? {
+                    scan_external_watch_path(
+                        &path,
+                        None,
+                        &mut entries,
+                        &mut visited_entries,
+                        &mut remaining_hash_bytes,
+                    )?;
+                }
+            }
             ExternalWatchSpec::Exact(path) => scan_external_watch_path(
                 path,
                 None,
@@ -5705,6 +5801,7 @@ fn scan_external_watch_specs(
 
 fn external_watch_specs_cover_path(specs: &[ExternalWatchSpec], path: &Path) -> bool {
     specs.iter().any(|spec| match spec {
+        ExternalWatchSpec::Skills(source) => path.starts_with(&source.path),
         ExternalWatchSpec::Exact(watched) | ExternalWatchSpec::Tree(watched) => {
             path.starts_with(watched)
         }
@@ -6290,6 +6387,98 @@ mod tests {
 
     use super::*;
     use crate::permissions::{PermissionDecision, PermissionMode};
+
+    #[tokio::test]
+    async fn configured_skill_sources_refresh_add_edit_remove_and_keep_trusted_precedence() {
+        let workspace = tempfile::tempdir().unwrap();
+        let imported = tempfile::tempdir().unwrap();
+        let package = imported.path().join("collection/shared-fixture");
+        std::fs::create_dir_all(&package).unwrap();
+        let file = package.join("SKILL.md");
+        let write = |description: &str, body: &str| {
+            std::fs::write(&file, format!("---\nname: source-refresh-fixture\ndescription: {description}\nmetadata:\n  revision: one\n---\n{body}")).unwrap()
+        };
+        write("first index", "private workflow body");
+        let context = ToolContext::new(
+            workspace.path().to_owned(),
+            PermissionManager::new(PermissionMode::Default, false, vec![], vec![]),
+        );
+        context
+            .set_skill_sources(vec![SkillSource {
+                path: imported.path().canonicalize().unwrap(),
+                follow_symlinks: false,
+                max_depth: 4,
+            }])
+            .unwrap();
+        context.reload_workspace_context().await.unwrap();
+        context.poll_external_file_changes().await.unwrap();
+        let index = context.effective_workspace_context_base();
+        assert!(index.contains("first index"));
+        assert!(!index.contains("private workflow body"));
+        let project = workspace
+            .path()
+            .join(".open-agent-harness/skills/source-refresh-fixture");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("SKILL.md"),
+            "---\nname: source-refresh-fixture\ndescription: untrusted shadow\n---\nproject",
+        )
+        .unwrap();
+        write("second index", "updated workflow body");
+        context.poll_external_file_changes().await.unwrap();
+        context.refresh_workspace_context_if_stale().await.unwrap();
+        assert_eq!(
+            context.skill("source-refresh-fixture").unwrap().description,
+            "second index"
+        );
+        assert_eq!(
+            context.skill("source-refresh-fixture").unwrap().trust,
+            crate::skills::SkillTrust::Trusted
+        );
+        let added = imported.path().join("added");
+        std::fs::create_dir(&added).unwrap();
+        std::fs::write(
+            added.join("SKILL.md"),
+            "---\nname: source-added-fixture\ndescription: new package\n---\nnew body",
+        )
+        .unwrap();
+        context.poll_external_file_changes().await.unwrap();
+        context.refresh_workspace_context_if_stale().await.unwrap();
+        assert!(context.skill("source-added-fixture").is_some());
+        std::fs::remove_file(added.join("SKILL.md")).unwrap();
+        context.poll_external_file_changes().await.unwrap();
+        context.refresh_workspace_context_if_stale().await.unwrap();
+        assert!(context.skill("source-added-fixture").is_none());
+        let conflicting = tempfile::tempdir().unwrap();
+        let duplicate = conflicting.path().join("duplicate");
+        std::fs::create_dir(&duplicate).unwrap();
+        std::fs::write(
+            duplicate.join("SKILL.md"),
+            "---\nname: source-refresh-fixture\ndescription: conflicting extension\n---\nbody",
+        )
+        .unwrap();
+        let extension =
+            crate::skills::discover_skill_root(conflicting.path(), conflicting.path()).unwrap();
+        let sources = context.skill_sources.read().unwrap().clone();
+        assert!(
+            context
+                .reload_skill_configuration(sources, extension)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            context.skill("source-refresh-fixture").unwrap().description,
+            "second index"
+        );
+        std::fs::write(&file, "---\nname: invalid/name\n---\nbroken").unwrap();
+        context.poll_external_file_changes().await.unwrap();
+        context.refresh_workspace_context_if_stale().await.unwrap();
+        assert!(!context.skill_catalog().issues().is_empty());
+        assert_eq!(
+            context.skill("source-refresh-fixture").unwrap().trust,
+            crate::skills::SkillTrust::Project
+        );
+    }
 
     #[test]
     fn secret_env_scrubber_updates_are_shared_across_context_clones() {

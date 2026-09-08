@@ -15,8 +15,9 @@ use serde_json::Value;
 use tokio::time::sleep;
 
 use crate::{
-    config::EndpointConfig,
+    config::{EndpointConfig, validate_model_id},
     network_trust::process_network_trust,
+    prompt::with_runtime_model_context,
     protocol::{
         ApiFormat, ReasoningEffort, RequestParts, StreamDecoder, encode_request_with_effort,
         parse_response,
@@ -205,6 +206,11 @@ impl ModelClient {
         tools: &[Value],
         on_text_delta: Option<&(dyn Fn(&str) + Send + Sync)>,
     ) -> Result<MessageResult> {
+        validate_model_id(model)?;
+        if system.len() > MAX_REQUEST_BYTES {
+            bail!("system prompt 超过 request 字节限制")
+        }
+        let system = with_runtime_model_context(system, model);
         let selected_route = self
             .model_routes
             .read()
@@ -221,7 +227,7 @@ impl ModelClient {
             RequestParts {
                 model,
                 max_tokens,
-                system,
+                system: &system,
                 messages,
                 tools,
                 stream: endpoint.stream,

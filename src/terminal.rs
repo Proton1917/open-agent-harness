@@ -79,6 +79,7 @@ const MAX_FULLSCREEN_STREAM_BYTES: usize = 64 * 1024;
 const MAX_PERMISSION_PREVIEW_BYTES: usize = 64 * 1024;
 const FULLSCREEN_CLICK_WINDOW: Duration = Duration::from_millis(500);
 const EMPTY_TRANSCRIPT_MESSAGE: &str = "Transcript is empty.";
+const DOUBLE_PRESS_TIMEOUT: Duration = Duration::from_millis(800);
 const MESSAGE_GUTTER_WIDTH: usize = 2;
 const MACOS_SPINNER_FRAMES: &[&str] = &["·", "✢", "✳", "✶", "✻", "✽", "✽", "✻", "✶", "✳", "✢", "·"];
 const GHOSTTY_SPINNER_FRAMES: &[&str] =
@@ -151,6 +152,7 @@ struct OutputState {
     fullscreen_stream: String,
     fullscreen_composer_reserve: u16,
     tool_displays: HashMap<String, ToolDisplay>,
+    tool_display_order: VecDeque<String>,
     markdown_stream: StreamingMarkdown,
     markdown_committed_lines: usize,
     markdown_preview_rows: usize,
@@ -205,6 +207,7 @@ impl Default for OutputState {
             fullscreen_stream: String::new(),
             fullscreen_composer_reserve: 1,
             tool_displays: HashMap::new(),
+            tool_display_order: VecDeque::new(),
             markdown_stream: StreamingMarkdown::new(MarkdownRenderOptions::default()),
             markdown_committed_lines: 0,
             markdown_preview_rows: 0,
@@ -515,6 +518,7 @@ impl ConversationUi {
         state.fullscreen_stream.clear();
         state.active_tools.clear();
         state.tool_displays.clear();
+        state.tool_display_order.clear();
         reset_markdown_stream(&mut state);
         state.fullscreen.clear();
         let empty = lines.len() == 1 && lines[0] == EMPTY_TRANSCRIPT_MESSAGE;
@@ -655,6 +659,42 @@ impl ConversationUi {
             },
             kind,
         )
+    }
+
+    pub fn view_live_transcript(&self) -> Result<()> {
+        let lines = {
+            let state = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut lines = VecDeque::new();
+            let mut bytes = 0usize;
+            for (text, action) in state.fullscreen.transcript_rows() {
+                let expanded = match action {
+                    Some(TranscriptAction::ToggleTool(id)) => state
+                        .tool_displays
+                        .get(id)
+                        .map(|display| display.content.as_str()),
+                    _ => None,
+                };
+                for line in std::iter::once(text).chain(expanded.into_iter().flat_map(str::lines)) {
+                    let mut end = line.len().min(16 * 1024);
+                    while !line.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let line = line[..end].to_owned();
+                    bytes = bytes.saturating_add(line.len());
+                    lines.push_back(line);
+                    while bytes > 8 * 1024 * 1024 || lines.len() > 10_000 {
+                        if let Some(old) = lines.pop_front() {
+                            bytes = bytes.saturating_sub(old.len());
+                        }
+                    }
+                }
+            }
+            lines.into_iter().collect::<Vec<_>>()
+        };
+        view_transcript(&lines)
     }
 
     fn fullscreen_action_at(&self, row: u16, column: u16) -> Option<TranscriptAction> {
@@ -1745,6 +1785,9 @@ fn apply_fullscreen_event(state: &mut OutputState, event: &QueryEvent) {
                 format_duration(*elapsed_ms)
             );
             if *collapsed {
+                if !state.tool_displays.contains_key(id) {
+                    state.tool_display_order.push_back(id.clone());
+                }
                 state.tool_displays.insert(
                     id.clone(),
                     ToolDisplay {
@@ -1756,6 +1799,19 @@ fn apply_fullscreen_event(state: &mut OutputState, event: &QueryEvent) {
                         expanded: false,
                     },
                 );
+                while state.tool_display_order.len() > 128
+                    || state
+                        .tool_displays
+                        .values()
+                        .map(|display| display.content.len())
+                        .sum::<usize>()
+                        > 8 * 1024 * 1024
+                {
+                    let Some(expired) = state.tool_display_order.pop_front() else {
+                        break;
+                    };
+                    state.tool_displays.remove(&expired);
+                }
                 state.fullscreen.push_action_message(
                     &line.replace("(select to expand)", "(click to expand)"),
                     TranscriptAction::ToggleTool(id.clone()),
@@ -2282,6 +2338,7 @@ pub enum ActiveTurnAction {
     Submit(String),
     Interrupt,
     ToggleTerminal,
+    ViewTranscript,
 }
 
 pub struct ActiveTurnInput {
@@ -2369,6 +2426,12 @@ impl ActiveTurnInput {
                     self.redraw()?;
                     return Ok(Some(ActiveTurnAction::Interrupt));
                 }
+                Event::Key(KeyEvent {
+                    code: KeyCode::Char('o'),
+                    modifiers: KeyModifiers::CONTROL,
+                    kind: KeyEventKind::Press,
+                    ..
+                }) => return Ok(Some(ActiveTurnAction::ViewTranscript)),
                 Event::Key(KeyEvent {
                     code: KeyCode::Char('u'),
                     modifiers,
@@ -2630,6 +2693,7 @@ pub struct InputReadContext<'a> {
 }
 
 pub struct InputReadActions<'a> {
+    pub set_permission_mode: &'a mut dyn FnMut(PermissionMode) -> Result<PermissionMode>,
     pub scheduled_prompt: &'a mut dyn FnMut() -> Result<Option<String>>,
     pub model_picker: &'a mut dyn FnMut() -> Result<ModelPickerOutcome>,
     pub rewind_picker: &'a mut dyn FnMut() -> Result<ModelPickerOutcome>,
@@ -2760,8 +2824,8 @@ pub fn view_transcript(lines: &[String]) -> Result<()> {
     }
     let full = bounded.into_iter().collect::<Vec<_>>();
     let compact = compact_transcript(&full);
-    let mut show_all = false;
-    let mut top = compact.len().saturating_sub(1);
+    let mut show_all = true;
+    let mut top = full.len().saturating_sub(1);
     let mut search = None::<String>;
     let mut matches = Vec::<TranscriptMatch>::new();
     let mut selected_match = 0usize;
@@ -2800,7 +2864,7 @@ pub fn view_transcript(lines: &[String]) -> Result<()> {
             )
         } else {
             format!(
-                "transcript {} · {}/{} · Ctrl-E show all · ↑↓/PgUp/PgDn · / search · [ dump · q exit",
+                "transcript {} · {}/{} · Ctrl-E toggle detail · ↑↓/PgUp/PgDn · / search · [ dump · Ctrl-O/q exit",
                 if show_all { "all" } else { "compact" },
                 top.saturating_add(1),
                 active.len().max(1)
@@ -2887,7 +2951,7 @@ pub fn view_transcript(lines: &[String]) -> Result<()> {
                 ..
             }
             | KeyEvent {
-                code: KeyCode::Char('c'),
+                code: KeyCode::Char('c' | 'o'),
                 modifiers: KeyModifiers::CONTROL,
                 ..
             } => break,
@@ -4060,6 +4124,50 @@ pub fn select_model(options: &[ModelOption], current: &str) -> Result<ModelPicke
     )
 }
 
+fn show_keyboard_shortcuts() -> Result<()> {
+    let shortcuts = [
+        ("?", "Open keyboard shortcuts from an empty prompt"),
+        (
+            "Shift-Tab",
+            "Cycle default, accept edits and plan permissions",
+        ),
+        (
+            "Shift-Esc",
+            "Return to default permissions unless startup locked",
+        ),
+        ("Esc Esc", "Open rewind from an empty prompt"),
+        (
+            "Ctrl-C",
+            "Interrupt work or clear input; press twice at idle to exit",
+        ),
+        (
+            "Ctrl-O",
+            "Expand transcript including full retained tool results",
+        ),
+        ("Ctrl-R", "Search input history"),
+        ("Ctrl-J / Alt-Enter", "Insert a newline"),
+        ("Ctrl-T", "Show task progress"),
+        ("Alt-P", "Choose a model"),
+        ("Ctrl-G", "Edit prompt in the external editor"),
+        ("Ctrl-S", "Stash or restore a prompt"),
+    ];
+    let options = shortcuts
+        .into_iter()
+        .map(|(key, description)| ModelOption {
+            value: key.to_owned(),
+            display_name: key.to_owned(),
+            description: description.to_owned(),
+        })
+        .collect::<Vec<_>>();
+    select_option_dialog(
+        &options,
+        "?",
+        "Keyboard shortcuts",
+        "↑↓ browse · Enter or Esc close",
+    )?;
+    Ok(())
+}
+
 pub fn select_rewind_checkpoint(options: &[ModelOption]) -> Result<ModelPickerOutcome> {
     let current = options.last().map_or("", |option| option.value.as_str());
     select_option(
@@ -4980,9 +5088,10 @@ impl InputEditor {
             copy_on_select,
         } = context;
         let InputReadActions {
+            set_permission_mode,
             scheduled_prompt,
             model_picker,
-            rewind_picker: _,
+            rewind_picker,
             workspace_search,
             terminal_panel,
             transcript_viewer,
@@ -5035,8 +5144,24 @@ impl InputEditor {
         let mut dismissed_argument_suggestions_for: Option<(String, usize)> = None;
         let mut live_prompt_suggestion: Option<String> = None;
         let mut needs_redraw = true;
+        let mut last_exit_press = None::<(KeyCode, Instant)>;
+        let mut last_escape_press = None::<Instant>;
 
         loop {
+            if last_exit_press.is_some_and(|(_, time)| time.elapsed() > DOUBLE_PRESS_TIMEOUT) {
+                last_exit_press = None;
+                if hint.starts_with("Press Ctrl-") {
+                    hint.clear();
+                    needs_redraw = true;
+                }
+            }
+            if last_escape_press.is_some_and(|time| time.elapsed() > DOUBLE_PRESS_TIMEOUT) {
+                last_escape_press = None;
+                if hint == "Press Esc again to rewind" {
+                    hint.clear();
+                    needs_redraw = true;
+                }
+            }
             #[cfg(unix)]
             if suspend_signal.take() {
                 let was_fullscreen = self
@@ -5299,6 +5424,50 @@ impl InputEditor {
             }
             let event = event::read()?;
             user_activity();
+            if let Event::Key(key) = &event {
+                if key.kind != KeyEventKind::Press
+                    && (key.code == KeyCode::Esc
+                        || (key.modifiers == KeyModifiers::CONTROL
+                            && matches!(key.code, KeyCode::Char('c' | 'd'))))
+                {
+                    continue;
+                }
+                if key.modifiers != KeyModifiers::CONTROL
+                    || !matches!(key.code, KeyCode::Char('c' | 'd'))
+                {
+                    last_exit_press = None;
+                }
+                if key.code != KeyCode::Esc || key.modifiers != KeyModifiers::NONE {
+                    last_escape_press = None;
+                }
+                if key.code == KeyCode::Esc && key.modifiers == KeyModifiers::SHIFT {
+                    match set_permission_mode(PermissionMode::Default) {
+                        Ok(actual) => {
+                            mode = actual;
+                            hint = format!("{} mode", mode_label(actual));
+                        }
+                        Err(error) => hint = format!("Mode unchanged: {error:#}"),
+                    }
+                    needs_redraw = true;
+                    continue;
+                }
+                if key.code == KeyCode::Char('?')
+                    && buffer.is_empty()
+                    && clipboard_images.is_empty()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
+                    rendered.erase(&mut out)?;
+                    drop(raw_guard.take());
+                    show_keyboard_shortcuts()?;
+                    raw_guard = Some(RawModeGuard::enter()?);
+                    rendered = RenderedInput::default();
+                    hint.clear();
+                    needs_redraw = true;
+                    continue;
+                }
+            }
             let accepts_prompt_suggestion = matches!(
                 &event,
                 Event::Key(KeyEvent {
@@ -5546,7 +5715,14 @@ impl InputEditor {
                                 | KeyCode::BackTab
                                 | KeyCode::Enter
                         );
-                    let key = if history_search.is_none()
+                    let idle_vim_escape = key.code == KeyCode::Esc
+                        && buffer.is_empty()
+                        && self
+                            .vim
+                            .as_ref()
+                            .is_some_and(|vim| vim.mode() == VimMode::Normal);
+                    let key = if !idle_vim_escape
+                        && history_search.is_none()
                         && !overlay_navigation
                         && !vim_history_search
                     {
@@ -6379,8 +6555,13 @@ impl InputEditor {
                                 hint =
                                     format!("{} mode is locked for this session", mode_label(mode));
                             } else {
-                                mode = next_mode(mode);
-                                hint = format!("{} mode", mode_label(mode));
+                                match set_permission_mode(next_mode(mode)) {
+                                    Ok(actual) => {
+                                        mode = actual;
+                                        hint = format!("{} mode", mode_label(mode));
+                                    }
+                                    Err(error) => hint = format!("Mode unchanged: {error:#}"),
+                                }
                             }
                         }
                         KeyEvent {
@@ -6401,6 +6582,7 @@ impl InputEditor {
                             ..
                         } => {
                             if !buffer.is_empty() || !clipboard_images.is_empty() {
+                                last_exit_press = None;
                                 buffer.clear();
                                 clipboard_images = Arc::new(Vec::new());
                                 pasted_texts = Arc::new(HashMap::new());
@@ -6408,7 +6590,15 @@ impl InputEditor {
                                 cursor_byte = 0;
                                 hint = "Input cleared".to_owned();
                             } else {
-                                hint = "Nothing to interrupt · use /exit to exit".to_owned();
+                                if last_exit_press.is_some_and(|(key, time)| {
+                                    key == KeyCode::Char('c')
+                                        && time.elapsed() <= DOUBLE_PRESS_TIMEOUT
+                                }) {
+                                    rendered.erase(&mut out)?;
+                                    return Ok(None);
+                                }
+                                last_exit_press = Some((KeyCode::Char('c'), Instant::now()));
+                                hint = "Press Ctrl-C again to exit".to_owned();
                             }
                         }
                         KeyEvent {
@@ -6416,7 +6606,14 @@ impl InputEditor {
                             modifiers: KeyModifiers::CONTROL,
                             ..
                         } if buffer.is_empty() && clipboard_images.is_empty() => {
-                            hint = "Use /exit to exit".to_owned();
+                            if last_exit_press.is_some_and(|(key, time)| {
+                                key == KeyCode::Char('d') && time.elapsed() <= DOUBLE_PRESS_TIMEOUT
+                            }) {
+                                rendered.erase(&mut out)?;
+                                return Ok(None);
+                            }
+                            last_exit_press = Some((KeyCode::Char('d'), Instant::now()));
+                            hint = "Press Ctrl-D again to exit".to_owned();
                         }
                         KeyEvent {
                             code: KeyCode::Esc, ..
@@ -6439,7 +6636,32 @@ impl InputEditor {
                                 cursor_byte = 0;
                                 hint = "Input cleared and saved to history".to_owned();
                             } else {
-                                hint = "No active turn · use /exit to exit".to_owned();
+                                if last_escape_press
+                                    .is_some_and(|time| time.elapsed() <= DOUBLE_PRESS_TIMEOUT)
+                                {
+                                    last_escape_press = None;
+                                    rendered.erase(&mut out)?;
+                                    drop(raw_guard.take());
+                                    let selected = rewind_picker();
+                                    raw_guard = Some(RawModeGuard::enter()?);
+                                    rendered = RenderedInput::default();
+                                    match selected? {
+                                        ModelPickerOutcome::Selected(target) => {
+                                            return Ok(Some(PromptRead {
+                                                text: format!("/rewind {target}"),
+                                                permission_mode: mode,
+                                                clipboard_images: Vec::new(),
+                                            }));
+                                        }
+                                        ModelPickerOutcome::Cancelled => {
+                                            hint =
+                                                "Rewind cancelled or no prior messages".to_owned()
+                                        }
+                                    }
+                                } else {
+                                    last_escape_press = Some(Instant::now());
+                                    hint = "Press Esc again to rewind".to_owned();
+                                }
                             }
                         }
                         KeyEvent {
@@ -7974,10 +8196,6 @@ struct RawModeGuard {
     active: bool,
 }
 
-struct RawModeSuspendGuard {
-    restore: bool,
-}
-
 #[cfg(unix)]
 struct SuspendSignalGuard {
     requested: Arc<AtomicBool>,
@@ -8296,94 +8514,12 @@ impl Drop for RawModeGuard {
     }
 }
 
-impl RawModeSuspendGuard {
-    fn acquire() -> Result<Self> {
-        let mut state = raw_mode_state()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.depth == 0 {
-            return Ok(Self { restore: false });
-        }
-        let had_bracketed_paste = state.bracketed_paste;
-        let had_keyboard_enhancement = state.keyboard_enhancement;
-        let mut out = io::stdout();
-        if had_keyboard_enhancement {
-            let _ = execute!(out, PopKeyboardEnhancementFlags);
-        }
-        if had_bracketed_paste {
-            let _ = execute!(out, DisableBracketedPaste);
-        }
-        let _ = execute!(
-            out,
-            ResetColor,
-            cursor::Show,
-            cursor::SetCursorStyle::DefaultUserShape
-        );
-        state.keyboard_enhancement = false;
-        state.bracketed_paste = false;
-        if let Err(error) = terminal::disable_raw_mode() {
-            state.bracketed_paste =
-                had_bracketed_paste && execute!(out, EnableBracketedPaste).is_ok();
-            state.keyboard_enhancement = had_keyboard_enhancement
-                && execute!(
-                    out,
-                    PushKeyboardEnhancementFlags(
-                        KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                            | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-                            | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
-                    )
-                )
-                .is_ok();
-            return Err(error.into());
-        }
-        Ok(Self { restore: true })
-    }
-
-    fn restore(&mut self) -> Result<()> {
-        if !self.restore {
-            return Ok(());
-        }
-        let mut state = raw_mode_state()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.depth == 0 {
-            self.restore = false;
-            return Ok(());
-        }
-        terminal::enable_raw_mode()?;
-        let mut out = io::stdout();
-        state.bracketed_paste = execute!(out, EnableBracketedPaste).is_ok();
-        state.keyboard_enhancement = execute!(
-            out,
-            PushKeyboardEnhancementFlags(
-                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-                    | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
-            )
-        )
-        .is_ok();
-        self.restore = false;
-        Ok(())
-    }
-}
-
-impl Drop for RawModeSuspendGuard {
-    fn drop(&mut self) {
-        let _ = self.restore();
-    }
-}
-
-pub(crate) fn run_cooked_terminal_modal<T>(action: impl FnOnce() -> Result<T>) -> Result<T> {
-    let modal = TerminalModalGuard::acquire();
-    let fullscreen = ActiveFullscreenSuspendGuard::acquire()?;
-    let mut raw = RawModeSuspendGuard::acquire()?;
-    let result = action();
-    flush_terminal_input_buffer();
-    let restore = raw.restore();
-    drop(fullscreen);
-    drop(modal);
-    restore?;
-    result
+pub(crate) fn run_question_terminal_modal<T>(action: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _modal = TerminalModalGuard::acquire();
+    let _raw = RawModeGuard::enter()?;
+    let _fullscreen = ActiveFullscreenSuspendGuard::acquire()?;
+    let _alternate = AlternateScreenGuard::enter()?;
+    action()
 }
 
 fn compact_display_path(path: &Path, width: usize) -> String {

@@ -5,12 +5,19 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use crossterm::{
+    cursor::MoveTo,
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    queue,
+    style::Print,
+    terminal::{Clear, ClearType},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::{control::ControlInterrupted, terminal::run_cooked_terminal_modal};
+use crate::{control::ControlInterrupted, terminal::run_question_terminal_modal};
 
 use super::{Tool, ToolContext, ToolOutput, object_schema, schema};
 
@@ -130,7 +137,10 @@ impl Tool for AskUserQuestionTool {
             bail!("AskUserQuestion 需要交互式终端或 stream-json control handler")
         } else {
             let _waiting = context.begin_user_interaction();
-            prompt_interactively(&parsed.questions)?
+            let Some(answers) = prompt_interactively(&parsed.questions)? else {
+                return Ok(ToolOutput::interrupted());
+            };
+            answers
         };
         validate_answers_complete(&parsed.questions, &answers)?;
         let rendered = parsed
@@ -138,11 +148,13 @@ impl Tool for AskUserQuestionTool {
             .iter()
             .map(|question| {
                 format!(
-                    "\"{}\"=\"{}\"",
-                    question.question,
-                    answers
-                        .get(&question.question)
-                        .expect("answers were validated")
+                    "{}={}",
+                    json!(question.question),
+                    json!(
+                        answers
+                            .get(&question.question)
+                            .expect("answers were validated")
+                    )
                 )
             })
             .collect::<Vec<_>>()
@@ -172,7 +184,7 @@ fn validate_questions(questions: &[Question]) -> Result<()> {
         }
         let mut labels = HashSet::new();
         for option in &question.options {
-            if option.label.eq_ignore_ascii_case("other") || option.label == "其他" {
+            if is_other_label(&option.label) {
                 bail!("不要显式提供 Other/其他选项；运行时会自动提供")
             }
             if !labels.insert(option.label.as_str()) {
@@ -212,98 +224,250 @@ fn validate_answers_complete(
     Ok(())
 }
 
-fn prompt_interactively(questions: &[Question]) -> Result<HashMap<String, String>> {
+fn is_other_label(label: &str) -> bool {
+    matches!(
+        label.trim().to_ascii_lowercase().as_str(),
+        "other"
+            | "other / 自定义"
+            | "other/custom"
+            | "other / custom"
+            | "custom"
+            | "其他"
+            | "其它"
+            | "自定义"
+            | "其他 / 自定义"
+    )
+}
+
+fn prompt_interactively(questions: &[Question]) -> Result<Option<HashMap<String, String>>> {
     if !io::stdin().is_terminal() {
         bail!("AskUserQuestion 需要交互式终端或 stream-json control handler")
     }
-    run_cooked_terminal_modal(|| prompt_interactively_cooked(questions))
+    run_question_terminal_modal(|| prompt_questions_raw(questions))
 }
 
-fn prompt_interactively_cooked(questions: &[Question]) -> Result<HashMap<String, String>> {
+fn prompt_questions_raw(questions: &[Question]) -> Result<Option<HashMap<String, String>>> {
     let mut answers = HashMap::new();
     for question in questions {
-        let width = crossterm::terminal::size()
-            .map_or(80, |(columns, _)| usize::from(columns).max(4))
-            .saturating_sub(1)
-            .max(1);
-        let mut out = io::stderr().lock();
-        writeln!(out)?;
-        write_wrapped_prompt_line(
-            &mut out,
-            &format!("[{}] ", display_text(&question.header)),
-            "  ",
-            &display_text(&question.question),
-            width,
-        )?;
-        for (index, option) in question.options.iter().enumerate() {
-            let prefix = format!("  {}. ", index + 1);
-            write_wrapped_prompt_line(
-                &mut out,
-                &prefix,
-                &" ".repeat(UnicodeWidthStr::width(prefix.as_str())),
-                &format!(
-                    "{} — {}",
-                    display_text(&option.label),
-                    display_text(&option.description)
-                ),
-                width,
-            )?;
+        let mut focused = 0usize;
+        let mut selected = vec![false; question.options.len() + 1];
+        let focus_count = selected.len() + usize::from(question.multi_select);
+        let mut custom = String::new();
+        let mut hint = String::new();
+        loop {
+            draw_question(question, focused, &selected, &custom, &hint)?;
+            match event::read()? {
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    if key.code == KeyCode::Esc
+                        || (key.modifiers.contains(KeyModifiers::CONTROL)
+                            && matches!(key.code, KeyCode::Char('c' | 'd')))
+                    {
+                        return Ok(None);
+                    }
+                    let other = focused == question.options.len();
+                    match key.code {
+                        KeyCode::Up | KeyCode::BackTab => {
+                            focused = focused.checked_sub(1).unwrap_or(focus_count - 1);
+                        }
+                        KeyCode::Down | KeyCode::Tab => focused = (focused + 1) % focus_count,
+                        KeyCode::Enter => {
+                            if other && custom.trim().is_empty() {
+                                hint = "请输入自定义答案，Esc 取消".to_owned();
+                                continue;
+                            }
+                            if question.multi_select && focused < selected.len() {
+                                selected[focused] = !selected[focused];
+                                hint = "选择 Submit 提交答案".to_owned();
+                                continue;
+                            } else if !question.multi_select {
+                                selected.fill(false);
+                                selected[focused] = true;
+                            }
+                            match answer_from_selection(question, &selected, &custom) {
+                                Ok(answer) => {
+                                    answers.insert(question.question.clone(), answer);
+                                    break;
+                                }
+                                Err(error) => hint = error.to_string(),
+                            }
+                        }
+                        KeyCode::Backspace if other => {
+                            let last = custom.grapheme_indices(true).next_back().map(|(i, _)| i);
+                            if let Some(index) = last {
+                                custom.truncate(index);
+                            }
+                            if question.multi_select {
+                                selected[focused] = !custom.trim().is_empty();
+                            }
+                        }
+                        KeyCode::Char('u')
+                            if other && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                        {
+                            custom.clear();
+                            if question.multi_select {
+                                selected[focused] = false;
+                            }
+                        }
+                        KeyCode::Char(' ')
+                            if question.multi_select && focused < question.options.len() =>
+                        {
+                            selected[focused] = !selected[focused]
+                        }
+                        KeyCode::Char(character)
+                            if !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            if other {
+                                if !character.is_control()
+                                    && custom.len() + character.len_utf8() <= MAX_RESPONSE_BYTES
+                                {
+                                    custom.push(character);
+                                    if question.multi_select {
+                                        selected[focused] = !custom.trim().is_empty();
+                                    }
+                                    hint.clear();
+                                } else {
+                                    hint = "回答长度已达到限制".to_owned();
+                                }
+                            } else if let Some(index) =
+                                character.to_digit(10).and_then(|n| n.checked_sub(1))
+                            {
+                                let index = index as usize;
+                                if index < selected.len() {
+                                    focused = index;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Event::Paste(text) if focused == question.options.len() => {
+                    let text = text.replace(['\r', '\n'], " ");
+                    if !text.chars().any(char::is_control)
+                        && custom.len().saturating_add(text.len()) <= MAX_RESPONSE_BYTES
+                    {
+                        custom.push_str(&text);
+                        if question.multi_select {
+                            selected[focused] = !custom.trim().is_empty();
+                        }
+                    } else {
+                        hint = "粘贴内容无效或超过回答长度限制".to_owned();
+                    }
+                }
+                _ => {}
+            }
         }
-        writeln!(out, "  {}. Other / 自定义", question.options.len() + 1)?;
-        let instruction = if question.multi_select {
-            "选择一个或多个编号（逗号分隔），或输入自定义答案"
-        } else {
-            "选择编号，或输入自定义答案"
-        };
-        write_wrapped_prompt_line(&mut out, "", "", instruction, width)?;
-        write!(out, "> ")?;
-        out.flush()?;
-        drop(out);
-        let mut response = String::new();
-        io::stdin()
-            .read_line(&mut response)
-            .context("读取用户回答失败")?;
-        if response.len() > MAX_RESPONSE_BYTES {
-            bail!("单个用户回答超过 {MAX_RESPONSE_BYTES} 字节限制")
-        }
-        let response = response.trim();
-        if response.is_empty() {
-            bail!("用户回答不能为空")
-        }
-        let answer = selected_labels(question, response).unwrap_or_else(|| response.to_owned());
-        answers.insert(question.question.clone(), answer);
     }
-    Ok(answers)
+    Ok(Some(answers))
+}
+
+fn answer_from_selection(question: &Question, selected: &[bool], custom: &str) -> Result<String> {
+    let mut labels = Vec::new();
+    for (index, chosen) in selected.iter().copied().enumerate() {
+        if !chosen {
+            continue;
+        }
+        if let Some(option) = question.options.get(index) {
+            labels.push(option.label.as_str());
+        } else {
+            if custom.trim().is_empty() {
+                bail!("请输入自定义答案")
+            }
+            labels.push(custom.trim());
+        }
+    }
+    let answer = labels.join(", ");
+    if answer.is_empty() || answer.len() > MAX_RESPONSE_BYTES {
+        bail!("回答不能为空或超过长度限制")
+    }
+    Ok(answer)
+}
+
+fn draw_question(
+    question: &Question,
+    focused: usize,
+    selected: &[bool],
+    custom: &str,
+    hint: &str,
+) -> Result<()> {
+    let (columns, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+    let width = usize::from(columns.saturating_sub(1)).max(1);
+    let height = usize::from(rows).max(1);
+    let mut lines = vec![format!("[{}]", display_text(&question.header))];
+    let question_lines = wrap_display_text(&question.question, width);
+    lines.extend(
+        question_lines
+            .into_iter()
+            .take(height.saturating_sub(7).clamp(1, 4)),
+    );
+    let visible = height.saturating_sub(lines.len() + 3).max(1);
+    let start = focused.saturating_sub(visible.saturating_sub(1));
+    let focus_count = selected.len() + usize::from(question.multi_select);
+    for index in (start..focus_count).take(visible) {
+        if index == selected.len() {
+            lines.push(format!(
+                "{} Submit",
+                if index == focused { "❯" } else { " " }
+            ));
+            continue;
+        }
+        let label = question
+            .options
+            .get(index)
+            .map_or("Other / 自定义", |option| option.label.as_str());
+        let check = if question.multi_select {
+            if selected[index] { "[x] " } else { "[ ] " }
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "{} {}. {check}{}",
+            if index == focused { "❯" } else { " " },
+            index + 1,
+            display_text(label)
+        ));
+    }
+    if focused == question.options.len() {
+        let tail = wrap_display_text(custom, width.saturating_sub(2).max(1))
+            .pop()
+            .unwrap_or_default();
+        lines.push(format!("> {tail}"));
+    } else if let Some(option) = question.options.get(focused) {
+        lines.push(display_text(&option.description));
+    }
+    lines.push(if hint.is_empty() {
+        if question.multi_select {
+            "↑↓ · Space 多选 · Enter 提交 · Esc 取消"
+        } else {
+            "↑↓ · Enter 提交 · Esc 取消"
+        }
+        .to_owned()
+    } else {
+        hint.to_owned()
+    });
+    let frame = crate::terminal_dialogs::DialogFrame::new(
+        lines,
+        None,
+        columns.saturating_sub(1).max(1),
+        rows,
+    );
+    let mut out = io::stdout().lock();
+    queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
+    for (index, line) in frame.lines().iter().enumerate() {
+        if index > 0 {
+            queue!(out, Print("\r\n"))?;
+        }
+        queue!(out, Print(line))?;
+    }
+    out.flush()?;
+    Ok(())
 }
 
 fn display_text(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn write_wrapped_prompt_line(
-    out: &mut impl Write,
-    first_prefix: &str,
-    continuation_prefix: &str,
-    text: &str,
-    width: usize,
-) -> Result<()> {
-    let prefix_width =
-        UnicodeWidthStr::width(first_prefix).max(UnicodeWidthStr::width(continuation_prefix));
-    let content_width = width.saturating_sub(prefix_width).max(1);
-    let wrapped = wrap_display_text(text, content_width);
-    for (index, line) in wrapped.iter().enumerate() {
-        writeln!(
-            out,
-            "{}{}",
-            if index == 0 {
-                first_prefix
-            } else {
-                continuation_prefix
-            },
-            line
-        )?;
-    }
-    Ok(())
 }
 
 fn wrap_display_text(value: &str, width: usize) -> Vec<String> {
@@ -328,28 +492,6 @@ fn wrap_display_text(value: &str, width: usize) -> Vec<String> {
         lines.push(current);
     }
     lines
-}
-
-fn selected_labels(question: &Question, response: &str) -> Option<String> {
-    let indexes = response
-        .split(',')
-        .map(str::trim)
-        .map(str::parse::<usize>)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .ok()?;
-    if indexes.is_empty() || (!question.multi_select && indexes.len() != 1) {
-        return None;
-    }
-    let labels = indexes
-        .into_iter()
-        .map(|index| {
-            question
-                .options
-                .get(index.checked_sub(1)?)
-                .map(|option| option.label.clone())
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(labels.join(", "))
 }
 
 #[cfg(test)]
@@ -390,13 +532,23 @@ mod tests {
             options: vec![option("A"), option("B")],
             multi_select: false,
         };
-        assert_eq!(selected_labels(&single, "2").as_deref(), Some("B"));
-        assert_eq!(selected_labels(&single, "1,2"), None);
+        assert_eq!(
+            answer_from_selection(&single, &[false, true, false], "").unwrap(),
+            "B"
+        );
+        assert!(answer_from_selection(&single, &[false, false, true], " ").is_err());
+        assert_eq!(
+            answer_from_selection(&single, &[false, false, true], "a custom answer").unwrap(),
+            "a custom answer"
+        );
         let multi = Question {
             multi_select: true,
             ..single
         };
-        assert_eq!(selected_labels(&multi, "1, 2").as_deref(), Some("A, B"));
+        assert_eq!(
+            answer_from_selection(&multi, &[true, true, true], "custom").unwrap(),
+            "A, B, custom"
+        );
     }
 
     #[test]

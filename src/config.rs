@@ -285,6 +285,11 @@ impl Settings {
         self.raw.get("model").and_then(Value::as_str)
     }
 
+    /// Only trusted settings can declare external workflow sources.
+    pub fn skill_sources(&self) -> Result<Vec<crate::skills::SkillSource>> {
+        crate::skills::parse_skill_sources(self.raw.get("skillSources"))
+    }
+
     /// Returns the trusted default main-agent selection. Project settings
     /// cannot contribute this key because their merge surface is deny-only.
     pub fn agent(&self) -> Result<Option<&str>> {

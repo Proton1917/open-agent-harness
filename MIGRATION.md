@@ -134,3 +134,12 @@ checks that comparison files are untracked, the release artifact does not
 contain private reference material or hidden account/telemetry metadata, the
 runtime has no hard-coded public endpoint, and required engineering
 instructions remain outside release packaging.
+
+
+## Verified interaction contracts
+
+The terminal implements shortcut help, timed double-key rewind/exit, actual permission-mode transitions, editable custom question answers, and retained tool-output expansion. Forward checkpoint statistics used by `/diff` are separate from restoration previews. Hook inspection and interactive plugin lifecycle commands expose this project's native local contracts, without promising another product's marketplace or private callbacks.
+
+A separate opt-in PTY differential runner replays the portable cases in `tests/fixtures/terminal-behavior-cases.json` against explicitly configured external reference software. It uses isolated local state and deterministic loopback model responses. Coverage ledgers describe implemented surfaces; only executed cases provide behavioral comparison evidence.
+
+Trusted `skillSources` imports standard workflow files/packages/collections through configuration, with bounded traversal, opt-in linked entries and request-boundary refresh. Ordinary prompts receive an index and invoked workflows receive their body. Every outbound model request carries the currently configured model identifier, including scoped overrides, while distinguishing metadata from verification of underlying model weights.

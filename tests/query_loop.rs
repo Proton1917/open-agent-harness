@@ -1015,7 +1015,8 @@ Audit $target now.
         temp.path().to_owned(),
         PermissionManager::new(PermissionMode::BypassPermissions, false, vec![], vec![]),
     );
-    context.set_skills(discover_skill_root(&skill_root, temp.path()).unwrap());
+    context.set_extension_skills(discover_skill_root(&skill_root, temp.path()).unwrap());
+    context.reload_workspace_context().await.unwrap();
     let mut engine = QueryEngine::new(
         client,
         ToolRegistry::default(),
@@ -1039,6 +1040,24 @@ Audit $target now.
     assert_eq!(requests[0]["model"], "root-model");
     assert_eq!(requests[1]["model"], "scoped-model");
     assert_eq!(requests[2]["model"], "root-model");
+    let initial_system = requests[0]["system"].as_str().unwrap();
+    assert!(
+        initial_system.contains("# Available local skills"),
+        "{initial_system}"
+    );
+    assert!(initial_system.contains("Scoped audit"), "{initial_system}");
+    assert!(!requests[0].to_string().contains("Audit src/lib.rs now."));
+    assert!(!initial_system.contains("Audit $target now."));
+    for request in requests.iter() {
+        let model = request["model"].as_str().unwrap();
+        let system = request["system"].as_str().unwrap();
+        assert!(
+            system.contains(&format!(
+                "Configured API model identifier for this request: \"{model}\""
+            )),
+            "{system}"
+        );
+    }
     let scoped_tools = requests[1]["tools"]
         .as_array()
         .unwrap()
@@ -1162,6 +1181,16 @@ Inspect $target directly.
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0]["model"], "direct-model");
     assert_eq!(requests[1]["model"], "root-model");
+    for request in requests.iter() {
+        let model = request["model"].as_str().unwrap();
+        let system = request["system"].as_str().unwrap();
+        assert!(
+            system.contains(&format!(
+                "Configured API model identifier for this request: \"{model}\""
+            )),
+            "{system}"
+        );
+    }
     assert_eq!(
         requests[0]["tools"]
             .as_array()
@@ -1872,6 +1901,10 @@ fn context_estimate_includes_system_prompt_and_tool_schemas() {
         },
     );
     assert!(engine.estimated_tokens() > 1_000);
+    assert_eq!(
+        engine.context_report().total_tokens,
+        engine.estimated_tokens()
+    );
 }
 
 fn tool_use_stream() -> String {

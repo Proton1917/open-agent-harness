@@ -74,6 +74,16 @@ fn resumed_session_stays_listed_and_repeated_selection_keeps_its_history() {
     terminal.write_all(b"/stats\r").unwrap();
     let stats = read_command_ready(&mut terminal, "messages: 1 user · 1 assistant/tool");
     assert!(stats.contains(&saved.id.to_string()), "{stats}");
+    terminal.write_all(b"\x1b").unwrap();
+    read_until(&mut terminal, "Press Esc again", Duration::from_secs(3));
+    terminal.write_all(b"\x1b").unwrap();
+    read_until(
+        &mut terminal,
+        "Restore conversation",
+        Duration::from_secs(3),
+    );
+    terminal.write_all(b"\x1b").unwrap();
+    read_until(&mut terminal, "Rewind cancelled", Duration::from_secs(3));
     assert_eq!(saved.load_history().unwrap(), history);
     terminal
         .write_all(b"/branch Branch roundtrip fixture\r")
@@ -560,7 +570,7 @@ fn empty_refusal_stream_is_rendered_instead_of_disappearing() {
 }
 
 #[test]
-fn composer_handles_mode_help_and_exits_only_through_slash_exit() {
+fn composer_handles_mode_help_and_slash_exit() {
     let _serial = serial_terminal_test();
     let (mut child, mut terminal) = spawn_terminal(&[]);
     let mut output = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
@@ -623,6 +633,35 @@ fn composer_handles_mode_help_and_exits_only_through_slash_exit() {
     }
     exit_with_slash(&mut child, &mut terminal);
     assert!(output.contains("accept edits"));
+}
+
+#[test]
+fn shortcut_help_permission_changes_and_timed_double_exit_are_real() {
+    let _serial = serial_terminal_test();
+    let (mut child, mut terminal) = spawn_terminal(&[]);
+    read_command_ready(&mut terminal, "? for shortcuts");
+    terminal.write_all(b"?").unwrap();
+    read_until(&mut terminal, "Keyboard shortcuts", Duration::from_secs(3));
+    terminal.write_all(b"\x1b").unwrap();
+    read_until(&mut terminal, "? for shortcuts", Duration::from_secs(3));
+    terminal.write_all(b"\x1b[Z").unwrap();
+    read_until(&mut terminal, "accept edits mode", Duration::from_secs(3));
+    terminal.write_all(b"\x1b[Z").unwrap();
+    read_until(&mut terminal, "plan mode", Duration::from_secs(3));
+    terminal.write_all(b"\x1b[27;2u").unwrap();
+    read_until(&mut terminal, "default mode", Duration::from_secs(3));
+    terminal.write_all(b"/status\r").unwrap();
+    let status = read_command_ready(&mut terminal, "permission: default");
+    assert!(status.contains("default"), "{status}");
+    terminal.write_all(b"\x03").unwrap();
+    read_until(&mut terminal, "Press Ctrl-C again", Duration::from_secs(3));
+    thread::sleep(Duration::from_millis(900));
+    assert!(child.try_wait().unwrap().is_none());
+    terminal.write_all(b"\x03").unwrap();
+    read_until(&mut terminal, "Press Ctrl-C again", Duration::from_secs(3));
+    assert!(child.try_wait().unwrap().is_none());
+    terminal.write_all(b"\x03").unwrap();
+    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
 }
 
 #[test]
@@ -909,7 +948,7 @@ fn external_termination_signals_restore_raw_and_fullscreen_terminal_modes() {
 }
 
 #[test]
-fn composer_reserves_process_exit_for_slash_exit_and_preserves_forward_delete() {
+fn composer_preserves_forward_delete_and_double_ctrl_d_exits() {
     let _serial = serial_terminal_test();
     let (mut child, mut terminal) = spawn_terminal(&[]);
     let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
@@ -926,16 +965,16 @@ fn composer_reserves_process_exit_for_slash_exit_and_preserves_forward_delete() 
     terminal.write_all(b"\x03").unwrap();
     let _ = read_until(&mut terminal, "Input cleared", Duration::from_secs(3));
     terminal.write_all(b"\x04").unwrap();
-    let first = read_until(&mut terminal, "Use /exit to exit", Duration::from_secs(3));
-    assert!(first.contains("Use /exit to exit"));
+    let first = read_until(
+        &mut terminal,
+        "Press Ctrl-D again to exit",
+        Duration::from_secs(3),
+    );
+    assert!(first.contains("Press Ctrl-D again to exit"));
     assert!(child.try_wait().unwrap().is_none());
 
     terminal.write_all(b"\x04").unwrap();
-    let repeated = read_until(&mut terminal, "Use /exit to exit", Duration::from_secs(3));
-    assert!(repeated.contains("Use /exit to exit"));
-    assert!(child.try_wait().unwrap().is_none());
-
-    exit_with_slash(&mut child, &mut terminal);
+    assert!(wait_for_exit(&mut child, Some(&mut terminal), Duration::from_secs(3)).success());
 }
 
 #[test]
@@ -1434,6 +1473,10 @@ fn active_turn_composer_ctrl_c_interrupts_and_returns_to_idle_input() {
     let active = read_until(&mut terminal, "esc to interrupt", Duration::from_secs(5));
     assert!(active.contains("esc to interrupt"), "{active}");
     wait_for_request_while_reading(&mut terminal, &request_ready_rx, Duration::from_secs(5));
+    terminal.write_all(b"\x0f").unwrap();
+    read_until(&mut terminal, "transcript all", Duration::from_secs(3));
+    terminal.write_all(b"\x0f").unwrap();
+    read_until(&mut terminal, "esc to interrupt", Duration::from_secs(3));
     terminal.write_all(b"\x03").unwrap();
     let interrupted = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
     release_tx.send(()).unwrap();
@@ -1892,8 +1935,18 @@ fn permission_interrupt_rolls_back_turn_and_returns_to_composer() {
 }
 
 #[test]
-fn ask_user_question_uses_cooked_wrapped_rows_and_restores_the_active_turn() {
+fn ask_user_question_custom_text_reaches_the_model_and_restores_the_active_turn() {
     let _serial = serial_terminal_test();
+    exercise_custom_question(false);
+}
+
+#[test]
+fn ask_user_question_multi_select_keeps_labels_and_custom_text() {
+    let _serial = serial_terminal_test();
+    exercise_custom_question(true);
+}
+
+fn exercise_custom_question(multi: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let followup_request = Arc::new(Mutex::new(String::new()));
@@ -1901,7 +1954,7 @@ fn ask_user_question_uses_cooked_wrapped_rows_and_restores_the_active_turn() {
     let server = thread::spawn(move || {
         let (mut first, _) = listener.accept().unwrap();
         let _ = read_request(&mut first);
-        let response = ask_user_question_stream();
+        let response = ask_user_question_stream(multi);
         write!(
             first,
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
@@ -1928,24 +1981,47 @@ fn ask_user_question_uses_cooked_wrapped_rows_and_restores_the_active_turn() {
     let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(3));
 
     terminal.write_all(b"ask me before continuing\r").unwrap();
-    let prompt = read_until(
-        &mut terminal,
-        "输入自定义答案\r\n> ",
-        Duration::from_secs(5),
-    );
-    wait_for_cooked_mode(&terminal, Duration::from_secs(2));
+    let prompt = read_until(&mut terminal, "Esc 取消", Duration::from_secs(5));
+    wait_for_raw_mode(&terminal, Duration::from_secs(2));
     assert!(prompt.contains("[Layout]"), "{prompt}");
-    assert!(prompt.contains("  1. Keep lines"), "{prompt}");
-    assert!(prompt.contains("  2. Interrupt"), "{prompt}");
+    assert!(prompt.contains("Keep lines"), "{prompt}");
+    assert!(prompt.contains("Interrupt"), "{prompt}");
     assert!(!prompt.contains("Active-turn input cleared"));
     assert_no_bare_line_feeds(prompt.as_bytes());
 
-    terminal.write_all(b"1\r").unwrap();
+    if multi {
+        terminal.write_all(b" ").unwrap();
+    }
+    terminal.write_all(b"3").unwrap();
+    read_until(&mut terminal, "> ", Duration::from_secs(3));
+    terminal.write_all(b"\r").unwrap();
+    read_until(&mut terminal, "请输入自定义答案", Duration::from_secs(3));
+    terminal
+        .write_all("自定义 \"quoted\" answer".as_bytes())
+        .unwrap();
+    if multi {
+        read_until(&mut terminal, "quoted", Duration::from_secs(3));
+        terminal.write_all(b"\x1b[B\r").unwrap();
+    } else {
+        terminal.write_all(b"\r").unwrap();
+    }
     let completed = read_until(&mut terminal, "ASK_USER_MODAL_DONE", Duration::from_secs(8));
     assert!(completed.contains("ASK_USER_MODAL_DONE"));
     wait_for_raw_mode(&terminal, Duration::from_secs(2));
     let request = followup_request.lock().unwrap();
-    assert!(request.contains("Keep lines"), "{request}");
+    let body: serde_json::Value =
+        serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let result = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .find(|block| block["type"] == "tool_result")
+        .unwrap();
+    let answer = result["content"].as_str().unwrap();
+    assert!(answer.contains("自定义 \\\"quoted\\\" answer"), "{answer}");
+    assert!(!answer.contains("=\"3\""), "{answer}");
+    assert_eq!(answer.contains("Keep lines,"), multi, "{answer}");
     drop(request);
 
     if !completed.contains("? for shortcuts") {
@@ -1953,6 +2029,88 @@ fn ask_user_question_uses_cooked_wrapped_rows_and_restores_the_active_turn() {
     }
     exit_with_slash(&mut child, &mut terminal);
     server.join().unwrap();
+}
+
+#[test]
+fn full_tool_output_can_be_expanded_during_and_after_the_turn() {
+    let _serial = serial_terminal_test();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        read_request(&mut first);
+        let response = single_tool_stream(
+            "expanded-result",
+            "printf 'line01\nline02\nline03\nline04\nline05\nline06\nline07\nline08\nline09\nline10\nFULL_TOOL_TAIL\n'",
+        );
+        write!(first, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}", response.len()).unwrap();
+        let (mut next, _) = listener.accept().unwrap();
+        read_request(&mut next);
+        ready_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let response = text_stream("EXPANSION_DONE");
+        write!(next, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}", response.len()).unwrap();
+    });
+    let (mut child, mut terminal) = spawn_terminal_with_args(
+        &[&format!("HARNESS_BASE_URL=http://{address}")],
+        &["--dangerously-skip-permissions"],
+    );
+    read_until(&mut terminal, "bypass permissions", Duration::from_secs(5));
+    wait_for_raw_mode(&terminal, Duration::from_secs(2));
+    terminal.write_all(b"show a long tool result\r").unwrap();
+    wait_for_request_while_reading(&mut terminal, &ready_rx, Duration::from_secs(5));
+    terminal.write_all(b"\x0f").unwrap();
+    read_until(&mut terminal, "FULL_TOOL_TAIL", Duration::from_secs(3));
+    terminal.write_all(b"\x0f").unwrap();
+    read_until(&mut terminal, "esc to interrupt", Duration::from_secs(3));
+    release_tx.send(()).unwrap();
+    read_until(&mut terminal, "EXPANSION_DONE", Duration::from_secs(5));
+    wait_for_raw_mode(&terminal, Duration::from_secs(2));
+    read_available(&mut terminal, Duration::from_millis(150));
+    terminal.write_all(b"\x0f").unwrap();
+    read_until(&mut terminal, "FULL_TOOL_TAIL", Duration::from_secs(3));
+    terminal.write_all(b"\x0f").unwrap();
+    read_until(
+        &mut terminal,
+        "Returned from transcript",
+        Duration::from_secs(3),
+    );
+    exit_with_slash(&mut child, &mut terminal);
+    server.join().unwrap();
+}
+
+#[test]
+fn cancelling_question_keeps_the_session_usable_for_a_followup() {
+    let _serial = serial_terminal_test();
+    for cancel in [b"\x1b".as_slice(), b"\x03".as_slice()] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for response in [
+                ask_user_question_stream(false),
+                text_stream("QUESTION_CANCEL_CONTINUED"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_request(&mut stream);
+                write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}", response.len()).unwrap();
+            }
+        });
+        let (mut child, mut terminal) =
+            spawn_terminal(&[&format!("HARNESS_BASE_URL=http://{address}")]);
+        read_command_ready(&mut terminal, "? for shortcuts");
+        terminal.write_all(b"ask before proceeding\r").unwrap();
+        read_until(&mut terminal, "Esc 取消", Duration::from_secs(5));
+        terminal.write_all(cancel).unwrap();
+        read_command_ready(&mut terminal, "Interrupted");
+        terminal
+            .write_all(b"continue after the cancelled question\r")
+            .unwrap();
+        read_command_ready(&mut terminal, "QUESTION_CANCEL_CONTINUED");
+        exit_with_slash(&mut child, &mut terminal);
+        server.join().unwrap();
+    }
 }
 
 #[test]
@@ -2432,22 +2590,6 @@ fn exit_with_slash(child: &mut Child, terminal: &mut File) {
     assert!(wait_for_exit(child, Some(terminal), Duration::from_secs(3)).success());
 }
 
-fn wait_for_cooked_mode(terminal: &File, timeout: Duration) {
-    let started = Instant::now();
-    while started.elapsed() < timeout {
-        let mut state = std::mem::MaybeUninit::<libc::termios>::uninit();
-        let result = unsafe { libc::tcgetattr(terminal.as_raw_fd(), state.as_mut_ptr()) };
-        if result == 0 {
-            let state = unsafe { state.assume_init() };
-            if state.c_lflag & libc::ICANON != 0 {
-                return;
-            }
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    panic!("PTY did not leave raw mode for interactive modal input")
-}
-
 fn assert_no_bare_line_feeds(output: &[u8]) {
     for (index, byte) in output.iter().enumerate() {
         if *byte == b'\n' {
@@ -2510,7 +2652,7 @@ fn single_tool_stream(id: &str, command: &str) -> String {
     })
 }
 
-fn ask_user_question_stream() -> String {
+fn ask_user_question_stream(multi: bool) -> String {
     let input = serde_json::json!({
         "questions": [{
             "question": "Which terminal behavior should remain stable while the model is running?",
@@ -2525,7 +2667,7 @@ fn ask_user_question_stream() -> String {
                     "description": "Allow Escape to stop the active model request immediately."
                 }
             ],
-            "multiSelect": false
+            "multiSelect": multi
         }]
     });
     [

@@ -359,6 +359,11 @@ async fn run_active_terminal_turn(
                                 let _ = sender.send(());
                             }
                         }
+                        Ok(Some(ActiveTurnAction::ViewTranscript)) => {
+                            if let Err(error) = active_input.run_modal(|| ui.view_live_transcript()) {
+                                terminal_error = Some(error.context("cannot open active transcript"));
+                            }
+                        }
                         Ok(Some(ActiveTurnAction::ToggleTerminal)) => {
                             if !terminal_panel_enabled {
                                 if let Err(error) = active_input.set_hint(
@@ -727,6 +732,7 @@ async fn run(
     // an explicit `--settings` plugin declaration remains explicit user input.
     let plugins = PluginCatalog::discover(&settings, &cwd, false)?;
     let mut plugin_count = plugins.plugins().len();
+    let mut loaded_plugins = plugins.plugins().to_vec();
     let mut plugin_mcp_definitions = plugins.mcp_servers().clone();
     let mut plugin_lsp_definitions = plugins.lsp_servers().clone();
     let settings_output_style = settings.output_style()?.map(ToOwned::to_owned);
@@ -775,6 +781,7 @@ async fn run(
     let mut custom_commands = CustomCommandCatalog::from_settings(&settings)?;
     custom_commands.merge(plugin_commands.clone())?;
     tool_context.set_extension_skills(plugin_skills);
+    tool_context.set_skill_sources(settings.skill_sources()?)?;
     tool_context.configure_plugin_monitors(plugin_monitors);
     let memory = AutoMemory::open(&cwd, &settings)?;
     let memory_context = render_memory_notice(&memory);
@@ -1003,6 +1010,7 @@ async fn run(
         }
         tool_context.set_workspace_context_budget(MAX_SYSTEM_CONTEXT_BYTES - system.len());
         tool_context.reload_workspace_context().await?;
+        tool_context.poll_external_file_changes().await?;
         let command_context = tool_context.clone();
         let ui = ConversationUi::detect();
         let enhanced_terminal = !cli.print && ui.interactive();
@@ -1566,6 +1574,9 @@ async fn run(
                             &rewind_message_snapshot,
                         );
                         let mut rewind_picker = || select_rewind_checkpoint(&rewind_options);
+                        let mut set_permission_mode = |next| {
+                            command_context.set_terminal_permission_mode(next)
+                        };
                         let quick_open_files = file_suggestions
                             .iter()
                             .filter(|file| !file.is_dir)
@@ -1734,6 +1745,7 @@ async fn run(
                                     copy_on_select: ui_settings.copy_on_select,
                                 },
                                 InputReadActions {
+                                    set_permission_mode: &mut set_permission_mode,
                                     scheduled_prompt: &mut scheduled_prompt,
                                     model_picker: &mut model_picker,
                                     rewind_picker: &mut rewind_picker,
@@ -3113,14 +3125,17 @@ async fn run(
                     continue;
                 }
                 CommandOutcome::ShowSkills => {
+                    if let Err(error) = command_context.reload_workspace_context().await {
+                        eprintln!("Skill reload failed; the active catalog is unchanged: {error:#}");
+                    }
                     print_skill_status(&command_context);
                     continue;
                 }
                 CommandOutcome::ShowHooks => {
-                    println!(
-                        "Hooks: {}",
-                        if hooks.is_empty() { "none" } else { "configured" }
-                    );
+                    let rows = hooks.descriptions();
+                    if rows.is_empty() { println!("No hooks are configured in trusted settings."); }
+                    for row in &rows { println!("{}", serde_json::to_string_pretty(row)?); }
+                    println!("Hook rules come from trusted settings and local plugins; /reload-plugins reloads them.");
                     continue;
                 }
                 CommandOutcome::ShowMemory => {
@@ -3200,11 +3215,38 @@ async fn run(
                     print_sandbox_status(&command_context);
                     continue;
                 }
-                CommandOutcome::ShowPlugins => {
-                    println!(
-                        "Plugins: {} loaded; lifecycle commands: open-agent-harness plugin --help",
-                        plugin_count
-                    );
+                CommandOutcome::ShowPlugins(argument) => {
+                    if cli.bare || cli.safe_mode {
+                        println!("Plugins are disabled in this mode.");
+                        continue;
+                    }
+                    if argument.trim() == "reload" {
+                        queued_interactive_inputs.push_front("/reload-plugins".to_owned());
+                    } else {
+                        if argument.trim().is_empty() || argument.trim() == "list" {
+                            println!("Active local plugins:");
+                            for plugin in &loaded_plugins {
+                                println!("  {} {} — {}", bounded_single_line(&plugin.name, 64), plugin.version.as_deref().unwrap_or("unversioned"), bounded_single_line(&plugin.description, 240));
+                            }
+                            if loaded_plugins.is_empty() { println!("  none"); }
+                            println!("Installed cache:");
+                        }
+                        match open_agent_harness::plugin_manager::parse_slash_plugin_command(&argument, &command_context.cwd()) {
+                            Ok(command) => {
+                                let changed = matches!(command, open_agent_harness::cli::PluginCommand::Install {..} | open_agent_harness::cli::PluginCommand::Update {..} | open_agent_harness::cli::PluginCommand::Uninstall {..});
+                                if changed && !command_context.background_task_ids().await.is_empty() {
+                                    eprintln!("Stop background tasks before changing active plugins.");
+                                    continue;
+                                }
+                                match run_plugin_command(command).await {
+                                    Ok(()) if changed => queued_interactive_inputs.push_front("/reload-plugins".to_owned()),
+                                    Ok(()) => (),
+                                    Err(error) => eprintln!("Plugin command failed: {error:#}"),
+                                }
+                            }
+                            Err(error) => eprintln!("{error:#}"),
+                        }
+                    }
                     continue;
                 }
                 CommandOutcome::ReloadPlugins => {
@@ -3230,7 +3272,7 @@ async fn run(
                         let mcp_definitions = catalog.mcp_servers().clone();
                         let lsp_definitions = catalog.lsp_servers().clone();
                         let styles = catalog.available_output_style_names();
-                        let skills = catalog.skills().clone();
+                        let skills = (catalog.skills().clone(), refreshed_settings.skill_sources()?, catalog.plugins().to_vec());
                         let plugin_hooks = catalog.hooks().clone();
                         let next_plugin_commands = catalog.commands().clone();
                         let monitors = catalog.monitors().to_vec();
@@ -3289,6 +3331,10 @@ async fn run(
                             next_mcp_definitions,
                             next_lsp_definitions,
                         )) => {
+                            if let Err(error) = command_context.reload_skill_configuration(next_skills.1, next_skills.0).await {
+                                eprintln!("Plugin reload failed; current runtime kept unchanged: {error:#}");
+                                continue;
+                            }
                             let mcp_topology_changed =
                                 next_mcp_definitions != plugin_mcp_definitions;
                             let mut applied_mcp_definitions = plugin_mcp_definitions.clone();
@@ -3399,7 +3445,7 @@ async fn run(
                             }
                             hooks.finalize_async().await;
                             command_context.shutdown_monitors().await;
-                            command_context.set_extension_skills(next_skills);
+                            loaded_plugins = next_skills.2;
                             command_context.configure_plugin_monitors(next_monitors);
                             command_context.set_hooks(Arc::clone(&next_hooks));
                             engine.replace_hooks(Arc::clone(&next_hooks));
@@ -5059,7 +5105,7 @@ async fn handle_control_slash_command(
                 metadata.file_histories,
                 (!argument.is_empty()).then_some(argument),
             )?;
-            let (stats, message_count) = engine.diff_files(checkpoint)?;
+            let (stats, message_count) = engine.changes_since_checkpoint(checkpoint)?;
             handled(json!({
                 "checkpointId":checkpoint,
                 "filesChanged":stats.files_changed,
@@ -5141,7 +5187,9 @@ async fn handle_control_slash_command(
                 "argumentHint":skill.argument_hint,
             })).collect::<Vec<_>>()
         })),
-        "/hooks" => handled(json!({"configured":!metadata.hooks.is_empty()})),
+        "/hooks" => handled(
+            json!({"configured":!metadata.hooks.is_empty(), "rules":metadata.hooks.descriptions()}),
+        ),
         "/memory" => handled(json!({
             "enabled":metadata.memory.enabled(),
             "entries":if metadata.memory.enabled() {
@@ -5208,10 +5256,14 @@ async fn handle_control_slash_command(
                 "unavailableReason":sandbox.unavailable_reason(),
             }))
         }
-        "/plugin" => handled(json!({
+        "/plugin" if argument.is_empty() || argument == "list" => handled(json!({
             "loaded":metadata.plugin_count,
-            "lifecycleCommand":"open-agent-harness plugin --help"
+            "installed":open_agent_harness::plugin_manager::PluginManager::user_default()?.list()?.into_iter().map(|plugin| json!({"name":plugin.id,"version":plugin.version,"sha256":plugin.sha256})).collect::<Vec<_>>(),
+            "interactiveActions":["list","validate","install","update","uninstall","reload"]
         })),
+        "/plugin" => bail!(
+            "Plugin lifecycle actions are available in the interactive terminal or the plugin CLI subcommand"
+        ),
         "/transcript" => handled(json!({
             "messageCount":engine.messages.len(),
             "viewer":"Ctrl-O transcript viewer is available in an interactive TTY"
@@ -6830,7 +6882,7 @@ fn print_checkpoint_diff(
         histories,
         (!argument.is_empty()).then_some(argument),
     )?;
-    let (stats, message_count) = engine.diff_files(checkpoint)?;
+    let (stats, message_count) = engine.changes_since_checkpoint(checkpoint)?;
     println!("Checkpoint {checkpoint}");
     println!(
         "  workspace: {} file(s), +{} -{}",
@@ -6840,8 +6892,8 @@ fn print_checkpoint_diff(
     );
     println!(
         "  conversation: {} -> {} message(s)",
-        engine.messages.len(),
-        message_count
+        message_count,
+        engine.messages.len()
     );
     for path in stats.files_changed.iter().take(50) {
         println!("  {}", path.display());
@@ -8151,6 +8203,15 @@ fn transcript_lines(messages: &[Message]) -> Vec<String> {
                                 data_limit,
                                 &mut truncated,
                             );
+                            if let Some(input) = block.get("input") {
+                                push_transcript_text(
+                                    &mut lines,
+                                    &serde_json::to_string_pretty(input).unwrap_or_default(),
+                                    data_limit,
+                                    MAX_TRANSCRIPT_LINE_BYTES,
+                                    &mut truncated,
+                                );
+                            }
                         }
                         "tool_result" => {
                             let status = if block
@@ -8176,6 +8237,20 @@ fn transcript_lines(messages: &[Message]) -> Vec<String> {
                                     MAX_TRANSCRIPT_LINE_BYTES,
                                     &mut truncated,
                                 );
+                            } else if let Some(content) =
+                                block.get("content").and_then(Value::as_array)
+                            {
+                                for part in content {
+                                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                        push_transcript_text(
+                                            &mut lines,
+                                            text,
+                                            data_limit,
+                                            MAX_TRANSCRIPT_LINE_BYTES,
+                                            &mut truncated,
+                                        );
+                                    }
+                                }
                             }
                         }
                         "image" | "document" => {
@@ -8364,6 +8439,9 @@ async fn print_task_status(
 
 fn print_skill_status(context: &ToolContext) {
     let catalog = context.skill_catalog();
+    for issue in catalog.issues() {
+        eprintln!("Skill skipped: {}", bounded_single_line(issue, 1024));
+    }
     if catalog.is_empty() {
         println!("No Skills are available.");
         return;
@@ -9287,7 +9365,12 @@ fn available_command_suggestions(
             Some("[filter]"),
         ),
         ("help", &[][..], "Show available commands", None),
-        ("hooks", &[][..], "Show hook configuration status", None),
+        (
+            "hooks",
+            &[][..],
+            "Inspect configured hook events and rules",
+            None,
+        ),
         ("init", &[][..], "Create or improve AGENTS.md", None),
         (
             "loop",
@@ -9331,7 +9414,12 @@ fn available_command_suggestions(
             "Enable plan mode or view the current saved plan",
             Some("[open|<description>]"),
         ),
-        ("plugin", &[][..], "Show trusted plugin status", None),
+        (
+            "plugin",
+            &[][..],
+            "Manage trusted local plugins",
+            Some("[list|validate|install|update|uninstall|reload]"),
+        ),
         (
             "reload-plugins",
             &[][..],

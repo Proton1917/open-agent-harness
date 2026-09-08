@@ -381,6 +381,7 @@ pub async fn run_stdio_server(
     context.configure_secret_env_scrubber(&settings)?;
     let (plugin_skills, _plugin_commands, plugin_hooks, plugin_monitors) = plugins.into_parts();
     context.set_extension_skills(plugin_skills);
+    context.set_skill_sources(settings.skill_sources()?)?;
     context.configure_plugin_monitors(plugin_monitors);
     let hooks = Arc::new(HookRunner::from_settings_and_plugins(
         &settings,
@@ -388,6 +389,7 @@ pub async fn run_stdio_server(
     )?);
     context.set_hooks(Arc::clone(&hooks));
     context.reload_workspace_context().await?;
+    context.poll_external_file_changes().await?;
 
     let mut active_tools = Vec::new();
     let mut deferred_tools = Vec::new();

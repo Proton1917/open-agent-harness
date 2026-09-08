@@ -2070,7 +2070,7 @@ fn stream_json_rewind_dry_run_previews_then_rewinds_files_and_conversation() {
             serde_json::json!({
                 "type":"message", "id":"write", "role":"assistant",
                 "content":[{"type":"tool_use", "id":"write-1", "name":"Write",
-                    "input":{"file_path":"dry-run.txt", "content":"changed"}}],
+                    "input":{"file_path":"dry-run.txt", "content":"changed\n".repeat(20)}}],
                 "stop_reason":"tool_use",
                 "usage":{"input_tokens":1,"output_tokens":1}
             })
@@ -2166,6 +2166,20 @@ fn stream_json_rewind_dry_run_previews_then_rewinds_files_and_conversation() {
         stdin,
         "{}",
         serde_json::json!({
+            "type":"user", "message":{"role":"user", "content":"/diff"}
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let forward = wait_for_stream_json(&stdout_rx, Duration::from_secs(10), |line| {
+        line["type"] == "result" && line["command_result"].get("insertions").is_some()
+    });
+    assert_eq!(forward["command_result"]["insertions"], 20);
+    assert_eq!(forward["command_result"]["deletions"], 0);
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
             "type":"control_request", "request_id":"dry-run-1",
             "request":{"subtype":"rewind_files", "userMessageId":user_id, "dryRun":true}
         })
@@ -2175,7 +2189,10 @@ fn stream_json_rewind_dry_run_previews_then_rewinds_files_and_conversation() {
     wait_for_stream_json(&stdout_rx, Duration::from_secs(10), |line| {
         line["type"] == "control_response" && line["response"]["request_id"] == "dry-run-1"
     });
-    assert_eq!(std::fs::read_to_string(&written).unwrap(), "changed");
+    assert_eq!(
+        std::fs::read_to_string(&written).unwrap(),
+        "changed\n".repeat(20)
+    );
     writeln!(
         stdin,
         "{}",
@@ -2224,7 +2241,7 @@ fn stream_json_rewind_dry_run_previews_then_rewinds_files_and_conversation() {
         .unwrap();
     assert_eq!(response["response"]["subtype"], "success");
     assert_eq!(response["response"]["response"]["canRewind"], true);
-    assert_eq!(response["response"]["response"]["deletions"], 1);
+    assert_eq!(response["response"]["response"]["deletions"], 20);
     let rewind = lines
         .iter()
         .find(|line| {
