@@ -31,6 +31,50 @@ struct MockResponse {
 }
 
 #[tokio::test]
+async fn messages_sse_accepts_a_leading_utf8_bom_with_mixed_line_endings() {
+    let events = [
+        json!({"type":"message_start", "message":{
+            "type":"message", "role":"assistant", "id":"bom-test", "content":[]
+        }}),
+        json!({"type":"content_block_start", "index":0,
+            "content_block":{"type":"text", "text":"中文 stream"}}),
+        json!({"type":"content_block_stop", "index":0}),
+        json!({"type":"message_delta", "delta":{"stop_reason":"end_turn"}}),
+        json!({"type":"message_stop"}),
+    ];
+    for ending in ["\n", "\r\n", "\r"] {
+        let body = format!(
+            "\u{feff}{}",
+            events
+                .iter()
+                .map(|event| format!("data: {event}{ending}{ending}"))
+                .collect::<String>()
+        );
+        let (address, requests, server) = spawn_server(vec![MockResponse {
+            content_type: "text/event-stream",
+            body,
+        }]);
+        let client =
+            ModelClient::new(endpoint(address, "/v1/messages", ApiFormat::Messages, true)).unwrap();
+        let result = client
+            .messages(
+                "mock",
+                1024,
+                "local fixture",
+                &[Message::user_text("hello")],
+                &[],
+                None,
+            )
+            .await;
+        server.join().unwrap();
+        let result = result.unwrap();
+        assert_eq!(result.response.content[0]["text"], "中文 stream");
+        assert!(result.streamed_text);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn chat_completions_round_trips_tools_and_openrouter_stream_conventions() {
     let responses = vec![
         MockResponse {

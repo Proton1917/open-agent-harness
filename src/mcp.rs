@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc, RwLock as StdRwLock,
+        Arc, Mutex as StdMutex, RwLock as StdRwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc as std_mpsc,
     },
@@ -494,7 +494,10 @@ impl McpRpc for SdkControlRpc {
         params: Option<Value>,
         request_timeout: Duration,
     ) -> Result<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self
+            .next_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| anyhow::anyhow!("SDK MCP request id 已耗尽"))?;
         let mut message = json!({"jsonrpc":"2.0", "id":id, "method":method});
         if let Some(params) = params {
             message["params"] = params;
@@ -658,7 +661,31 @@ struct LegacySseMcpRpc {
 }
 
 type LegacyPending =
-    Arc<Mutex<HashMap<String, oneshot::Sender<std::result::Result<Value, String>>>>>;
+    Arc<StdMutex<HashMap<String, oneshot::Sender<std::result::Result<Value, String>>>>>;
+
+struct LegacyPendingGuard {
+    pending: LegacyPending,
+    key: String,
+}
+
+impl Drop for LegacyPendingGuard {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.key);
+    }
+}
+
+struct ConnectingListener(Option<JoinHandle<()>>);
+
+impl Drop for ConnectingListener {
+    fn drop(&mut self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+}
 
 struct LegacySseListenerConfig {
     endpoint: Url,
@@ -2149,10 +2176,10 @@ impl HttpMcpRpc {
 #[async_trait]
 impl McpRpc for HttpMcpRpc {
     async fn request(&self, method: &str, params: Option<Value>) -> Result<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if id == u64::MAX {
-            bail!("MCP HTTP request id 已耗尽")
-        }
+        let id = self
+            .next_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| anyhow::anyhow!("MCP HTTP request id 已耗尽"))?;
         let mut message = json!({"jsonrpc": "2.0", "id": id, "method": method});
         if let Some(params) = params {
             message["params"] = params;
@@ -2168,10 +2195,10 @@ impl McpRpc for HttpMcpRpc {
         params: Option<Value>,
         request_timeout: Duration,
     ) -> Result<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if id == u64::MAX {
-            bail!("MCP HTTP request id 已耗尽")
-        }
+        let id = self
+            .next_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| anyhow::anyhow!("MCP HTTP request id 已耗尽"))?;
         let mut message = json!({"jsonrpc": "2.0", "id": id, "method": method});
         if let Some(params) = params {
             message["params"] = params;
@@ -2199,13 +2226,13 @@ impl McpRpc for HttpMcpRpc {
     }
 
     async fn start_notifications(&self) {
+        let Some(session) = self.session_id.lock().await.clone() else {
+            return;
+        };
+        let mut listener = self.listener_task.lock().await;
         if self.listener_started.swap(true, Ordering::AcqRel) {
             return;
         }
-        let Some(session) = self.session_id.lock().await.clone() else {
-            self.listener_started.store(false, Ordering::Release);
-            return;
-        };
         let task = tokio::spawn(http_notification_loop(
             HttpNotificationConfig {
                 url: self.url.clone(),
@@ -2222,7 +2249,7 @@ impl McpRpc for HttpMcpRpc {
             self.events.clone(),
             Arc::clone(&self.closing),
         ));
-        *self.listener_task.lock().await = Some(task);
+        *listener = Some(task);
     }
 
     async fn diagnostic_excerpt(&self) -> String {
@@ -2315,11 +2342,11 @@ impl LegacySseMcpRpc {
         }
 
         let post_url = Arc::new(Mutex::new(None));
-        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(StdMutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(128);
         let closing = Arc::new(AtomicBool::new(false));
         let (endpoint_sender, endpoint_receiver) = oneshot::channel();
-        let listener_task = tokio::spawn(legacy_sse_listener(
+        let mut listener_task = ConnectingListener(Some(tokio::spawn(legacy_sse_listener(
             response,
             LegacySseListenerConfig {
                 endpoint: endpoint.clone(),
@@ -2334,13 +2361,12 @@ impl LegacySseMcpRpc {
                 request_handler: request_handler.clone(),
             },
             endpoint_sender,
-        ));
+        ))));
         let endpoint_result = timeout(request_timeout, endpoint_receiver)
             .await
             .map_err(|_| anyhow::anyhow!("MCP legacy SSE endpoint event timeout"))?
             .context("MCP legacy SSE stream 在 endpoint event 前关闭")?;
         if let Err(error) = endpoint_result {
-            listener_task.abort();
             bail!("{error}")
         }
         Ok(Self {
@@ -2353,7 +2379,7 @@ impl LegacySseMcpRpc {
             next_id: AtomicU64::new(1),
             pending,
             events,
-            listener_task: Mutex::new(Some(listener_task)),
+            listener_task: Mutex::new(listener_task.0.take()),
             closing,
         })
     }
@@ -2392,10 +2418,10 @@ impl LegacySseMcpRpc {
         params: Option<Value>,
         request_timeout: Duration,
     ) -> Result<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if id == u64::MAX {
-            bail!("MCP legacy SSE request id 已耗尽")
-        }
+        let id = self
+            .next_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| anyhow::anyhow!("MCP legacy SSE request id 已耗尽"))?;
         let mut message = json!({"jsonrpc":"2.0", "id":id, "method":method});
         if let Some(params) = params {
             message["params"] = params;
@@ -2403,12 +2429,19 @@ impl LegacySseMcpRpc {
         let key = mcp_id_key(&json!(id))?;
         let (sender, receiver) = oneshot::channel();
         {
-            let mut pending = self.pending.lock().await;
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             if pending.len() >= MAX_LEGACY_PENDING_REQUESTS {
                 bail!("MCP legacy SSE pending request 超过 {MAX_LEGACY_PENDING_REQUESTS} 项限制")
             }
             pending.insert(key.clone(), sender);
         }
+        let _pending = LegacyPendingGuard {
+            pending: Arc::clone(&self.pending),
+            key,
+        };
         let outcome = timeout(request_timeout, async {
             self.post_with_timeout(&message, request_timeout).await?;
             match receiver.await {
@@ -2419,16 +2452,10 @@ impl LegacySseMcpRpc {
         })
         .await;
         match outcome {
-            Ok(result) => {
-                if result.is_err() {
-                    self.pending.lock().await.remove(&key);
-                }
-                result
-            }
+            Ok(result) => result,
             Err(_) => {
-                self.pending.lock().await.remove(&key);
                 let _ = timeout(
-                    Duration::from_secs(1),
+                    Duration::from_millis(100),
                     self.notify(
                         "notifications/cancelled",
                         Some(json!({"requestId":id, "reason":"client timeout"})),
@@ -2485,7 +2512,7 @@ impl McpRpc for LegacySseMcpRpc {
         if let Some(task) = self.listener_task.lock().await.take() {
             task.abort();
         }
-        fail_legacy_pending(&self.pending, "MCP legacy SSE 正在关闭").await;
+        fail_legacy_pending(&self.pending, "MCP legacy SSE 正在关闭");
     }
 }
 
@@ -2617,7 +2644,12 @@ async fn legacy_sse_listener(
                 }
             };
             redact_json_secrets(&mut message, &response_secrets);
-            if let Some(sender) = config.pending.lock().await.remove(&key) {
+            if let Some(sender) = config
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&key)
+            {
                 let result = parse_rpc_result(&message).map_err(|error| format!("{error:#}"));
                 let _ = sender.send(result);
             }
@@ -2630,7 +2662,7 @@ async fn legacy_sse_listener(
     if let Some(sender) = endpoint_sender.take() {
         let _ = sender.send(Err(reason.clone()));
     }
-    fail_legacy_pending(&config.pending, &reason).await;
+    fail_legacy_pending(&config.pending, &reason);
 }
 
 async fn legacy_post_json(
@@ -2723,10 +2755,10 @@ fn mcp_id_key(id: &Value) -> Result<String> {
     }
 }
 
-async fn fail_legacy_pending(pending: &LegacyPending, reason: &str) {
+fn fail_legacy_pending(pending: &LegacyPending, reason: &str) {
     let senders = pending
         .lock()
-        .await
+        .unwrap_or_else(|error| error.into_inner())
         .drain()
         .map(|(_, sender)| sender)
         .collect::<Vec<_>>();
@@ -6427,6 +6459,78 @@ mod tests {
         permissions::{PermissionManager, PermissionMode},
         tools::{ToolContext, ToolRegistry},
     };
+
+    #[tokio::test]
+    async fn legacy_sse_cancelled_request_does_not_consume_pending_capacity() {
+        let (events, _) = broadcast::channel(1);
+        let rpc = LegacySseMcpRpc {
+            post_url: Arc::new(Mutex::new(None)),
+            headers: HeaderMap::new(),
+            secrets: vec![],
+            credential: None,
+            allow_private_network: true,
+            request_timeout: Duration::from_secs(1),
+            next_id: AtomicU64::new(1),
+            pending: Arc::new(StdMutex::new(HashMap::new())),
+            events,
+            listener_task: Mutex::new(None),
+            closing: Arc::new(AtomicBool::new(false)),
+        };
+        let blocked_post = rpc.post_url.lock().await;
+        assert!(
+            timeout(Duration::from_millis(30), rpc.request("wait", None))
+                .await
+                .is_err()
+        );
+        drop(blocked_post);
+        let pending = rpc.pending.lock().unwrap().len();
+        rpc.shutdown().await;
+        assert_eq!(
+            pending, 0,
+            "cancelled legacy SSE request leaked a pending slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_sse_failed_connect_drops_the_notification_stream() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut bytes = [0; 2048];
+            while !request.windows(4).any(|value| value == b"\r\n\r\n") {
+                let count = socket.read(&mut bytes).await.unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&bytes[..count]);
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n: waiting\n\n").await.unwrap();
+            matches!(
+                timeout(Duration::from_secs(1), socket.read(&mut bytes)).await,
+                Ok(Ok(0))
+            )
+        });
+        let result = LegacySseMcpRpc::connect(
+            Url::parse(&format!("http://{address}/sse")).unwrap(),
+            HeaderMap::new(),
+            vec![],
+            None,
+            true,
+            Duration::from_millis(100),
+            McpClientRequestHandler {
+                server_name: "fixture".into(),
+                roots: vec![],
+                elicitation: Arc::new(ElicitationBridge::new(Duration::from_secs(1))),
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(
+            server.await.unwrap(),
+            "failed connect left a detached SSE listener alive"
+        );
+    }
 
     fn image_fixture(format: ImageFormat, width: u32, height: u32) -> Vec<u8> {
         let image = ImageBuffer::from_fn(width, height, |x, y| {

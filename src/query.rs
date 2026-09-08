@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, bail};
@@ -132,6 +132,15 @@ pub enum QueryEvent {
 #[error("turn interrupted by user")]
 struct TurnInterrupted;
 
+#[derive(Default)]
+struct InterruptedProgress {
+    text: String,
+    text_truncated: bool,
+    results: HashMap<String, Value>,
+    result_bytes: usize,
+    rollback_required: bool,
+}
+
 pub struct QueryEngine {
     client: ModelClient,
     pub model: String,
@@ -152,6 +161,8 @@ pub struct QueryEngine {
     max_tool_rounds: usize,
     structured_output_required: bool,
     last_checkpoint: Option<uuid::Uuid>,
+    interrupted_progress: Arc<Mutex<InterruptedProgress>>,
+    interrupted_turn: Option<TurnResult>,
 }
 
 #[derive(Debug, Clone)]
@@ -355,6 +366,8 @@ impl QueryEngine {
             max_tool_rounds: MAX_TOOL_ROUNDS,
             structured_output_required: false,
             last_checkpoint: None,
+            interrupted_progress: Arc::new(Mutex::new(InterruptedProgress::default())),
+            interrupted_turn: None,
         }
     }
 
@@ -452,6 +465,12 @@ impl QueryEngine {
             bail!("归一化后的用户消息超过 {MAX_USER_CONTENT_BYTES} 字节限制")
         }
         validate_direct_user_content(&content)?;
+        self.interrupted_turn = None;
+        *self
+            .interrupted_progress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = InterruptedProgress::default();
+        let accepted_content = content.clone();
         let usage_checkpoint = self.usage.clone();
         self.emit(QueryEvent::TurnStarted);
         let file_checkpoint = if self.tool_context.agent_depth() == 0 {
@@ -480,6 +499,11 @@ impl QueryEngine {
         let message_checkpoint = self.messages.clone();
         let message_checkpoint_len = message_checkpoint.len();
         let compaction_checkpoint = self.compaction_count;
+        let file_position_checkpoint = if self.tool_context.agent_depth() == 0 {
+            self.tool_context.file_history_message_positions()?
+        } else {
+            Default::default()
+        };
         let task_checkpoint = self.tool_context.background_task_ids().await;
         let task_notification_checkpoint =
             self.tool_context.background_notification_checkpoint().await;
@@ -502,6 +526,41 @@ impl QueryEngine {
             result = self.run_turn_inner(content) => Some(result),
             () = &mut cancel => None,
         };
+        let user_interrupted = result.as_ref().is_none_or(|result| {
+            result
+                .as_ref()
+                .is_err_and(|error| error.downcast_ref::<TurnInterrupted>().is_some())
+        });
+        let requires_rollback = self
+            .interrupted_progress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .rollback_required;
+        if user_interrupted && self.tool_context.agent_depth() == 0 && !requires_rollback {
+            cron_service.stop_wakeups();
+            self.tool_context
+                .rollback_background_tasks(&task_checkpoint)
+                .await;
+            if let Some(runtime) = agent_runtime {
+                runtime
+                    .rollback_new_background(&async_owner, &agent_checkpoint)
+                    .await;
+            }
+            if let Some(checkpoint) = &file_checkpoint {
+                self.tool_context.finish_file_checkpoint(checkpoint.id)?;
+                self.last_checkpoint = Some(checkpoint.id);
+            }
+            if hot_refresh_file_transaction {
+                self.tool_context.finish_hot_refresh_file_transaction()?;
+            }
+            self.retain_interrupted_turn(
+                accepted_content,
+                message_checkpoint_len,
+                compaction_checkpoint,
+            );
+            self.emit(QueryEvent::TurnInterrupted);
+            return Ok(None);
+        }
         match result {
             None => {
                 // A user abort ends provider-neutral dynamic pacing just like
@@ -531,6 +590,8 @@ impl QueryEngine {
                         .await;
                 }
                 if let Some(checkpoint) = &file_checkpoint {
+                    self.tool_context
+                        .restore_file_history_message_positions(&file_position_checkpoint)?;
                     let rollback = self
                         .tool_context
                         .rollback_file_checkpoint(checkpoint.id, message_checkpoint_len)
@@ -631,6 +692,13 @@ impl QueryEngine {
                         .await;
                 }
                 let mut workspace_files_rolled_back = false;
+                if let Err(cleanup) = self
+                    .tool_context
+                    .restore_file_history_message_positions(&file_position_checkpoint)
+                {
+                    error =
+                        error.context(format!("本轮失败且 checkpoint 位置恢复失败: {cleanup:#}"));
+                }
                 if let Some(checkpoint) = &file_checkpoint {
                     if let Err(cleanup) = self
                         .tool_context
@@ -685,6 +753,65 @@ impl QueryEngine {
                 }
             }
         }
+    }
+
+    fn retain_interrupted_turn(
+        &mut self,
+        accepted_content: Value,
+        original_len: usize,
+        original_compactions: usize,
+    ) {
+        let mut progress = self
+            .interrupted_progress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let compacted = self.compaction_count != original_compactions;
+        if !compacted && self.messages.len() == original_len {
+            self.messages.push(Message {
+                role: Role::User,
+                content: accepted_content,
+            });
+        }
+        if let Some(message) = self
+            .messages
+            .last()
+            .filter(|message| message.role == Role::Assistant)
+        {
+            let calls = message
+                .content
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|block| block["type"] == "tool_use")
+                .filter_map(|block| block["id"].as_str())
+                .collect::<Vec<_>>();
+            if !calls.is_empty() {
+                let results = calls.into_iter().map(|id| progress.results.remove(id).unwrap_or_else(|| json!({
+                    "type":"tool_result", "tool_use_id":id,
+                    "content":"Tool execution was interrupted before a complete result was available.",
+                    "is_error":true,
+                }))).collect();
+                self.messages.push(Message::tool_results(results));
+            }
+        }
+        if !progress.text.trim().is_empty() {
+            self.messages.push(Message::assistant(vec![
+                json!({"type":"text", "text":std::mem::take(&mut progress.text)}),
+            ]));
+        }
+        self.messages.push(Message::user_text("[The user interrupted this turn. Completed work is retained; continue only from the next user instruction.]"));
+        let start = if compacted { 0 } else { original_len };
+        self.interrupted_turn = Some(TurnResult {
+            text: String::new(),
+            new_messages: public_messages(&self.messages[start..]),
+            streamed_text: false,
+            compacted,
+            structured_output: None,
+        });
+    }
+
+    pub fn take_interrupted_turn(&mut self) -> Option<TurnResult> {
+        self.interrupted_turn.take()
     }
 
     pub fn set_event_sink(&mut self, event_sink: Option<QueryEventSink>) {
@@ -1004,7 +1131,7 @@ impl QueryEngine {
                 >= self.compact_config.auto_threshold()
         {
             let stats = self
-                .compact_preserving_suffix(None, Vec::new(), None, None, 0, CompactTrigger::Auto)
+                .compact_range(0, self.messages.len(), None, CompactTrigger::Auto)
                 .await?;
             compacted = true;
             if self.debug {
@@ -1104,16 +1231,44 @@ impl QueryEngine {
                 self.messages.push(Message::user_text(message));
             }
             let message_result = loop {
+                {
+                    let mut progress = self
+                        .interrupted_progress
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    progress.text.clear();
+                    progress.text_truncated = false;
+                }
                 self.emit(QueryEvent::RequestStarted { round: round + 1 });
                 let api_messages = normalize_for_api(&self.messages);
                 let system = self.effective_system_prompt();
                 let message_display_enabled = self.text_delta_sink.is_some()
                     && active_tool_context.hooks().has_event("MessageDisplay");
-                let text_delta_sink = if message_display_enabled {
-                    None
-                } else {
-                    self.text_delta_sink.as_deref()
+                let progress = Arc::clone(&self.interrupted_progress);
+                let display_sink = self.text_delta_sink.clone();
+                let capture = move |delta: &str| {
+                    let mut progress = progress.lock().unwrap_or_else(|error| error.into_inner());
+                    if !progress.text_truncated {
+                        let mut end = delta
+                            .len()
+                            .min(MAX_USER_TEXT_BYTES.saturating_sub(progress.text.len()));
+                        while !delta.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        progress.text.push_str(&delta[..end]);
+                        progress.text_truncated = end < delta.len();
+                    }
+                    drop(progress);
+                    if let Some(sink) = &display_sink {
+                        sink(delta);
+                    }
                 };
+                let text_delta_sink: Option<&(dyn Fn(&str) + Send + Sync)> =
+                    if message_display_enabled {
+                        None
+                    } else {
+                        Some(&capture)
+                    };
                 let active_client = self.client_for_model(&active_model);
                 match active_client
                     .messages(
@@ -1255,6 +1410,16 @@ impl QueryEngine {
             });
             self.messages
                 .push(Message::assistant(response.content.clone()));
+            {
+                let mut progress = self
+                    .interrupted_progress
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                progress.text.clear();
+                progress.text_truncated = false;
+                progress.results.clear();
+                progress.result_bytes = 0;
+            }
             if tool_uses.is_empty() {
                 if self.structured_output_required && structured_output.is_none() {
                     structured_retries = structured_retries.saturating_add(1);
@@ -1359,44 +1524,77 @@ impl QueryEngine {
                     })
                     .collect::<Vec<_>>(),
             );
-            let observer = self.event_sink.as_ref().map(|event_sink| {
-                let started_sink = Arc::clone(event_sink);
+            let observer = {
+                let started_sink = self.event_sink.clone();
                 let started_calls = Arc::clone(&call_events);
-                let finished_sink = Arc::clone(event_sink);
+                let finished_sink = self.event_sink.clone();
                 let finished_calls = Arc::clone(&call_events);
+                let progress = Arc::clone(&self.interrupted_progress);
                 ToolExecutionObserver::new(
                     Arc::new(move |index| {
                         if let Some((id, name, summary, path)) = started_calls.get(index) {
-                            started_sink(&QueryEvent::ToolStarted {
-                                id: id.clone(),
-                                name: name.clone(),
-                                summary: summary.clone(),
-                                path: path.clone(),
-                            });
+                            if let Some(sink) = &started_sink {
+                                sink(&QueryEvent::ToolStarted {
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                    summary: summary.clone(),
+                                    path: path.clone(),
+                                });
+                            }
                         }
                     }),
                     Arc::new(move |index, output, elapsed| {
                         if let Some((id, name, _, _)) = finished_calls.get(index) {
+                            let mut retained =
+                                progress.lock().unwrap_or_else(|error| error.into_inner());
+                            retained.rollback_required |= output.rollback_turn;
+                            let content = output
+                                .model_content
+                                .clone()
+                                .unwrap_or_else(|| Value::String(output.content.clone()));
+                            let bytes = serde_json::to_vec(&content)
+                                .map_or(usize::MAX, |bytes| bytes.len());
+                            let content = if retained.result_bytes.saturating_add(bytes)
+                                <= 8 * 1024 * 1024
+                            {
+                                retained.result_bytes += bytes;
+                                content
+                            } else {
+                                Value::String(format!(
+                                    "{}\n[Attachment omitted from interrupted context; read it again if needed.]",
+                                    output.content
+                                ))
+                            };
+                            retained.results.insert(
+                                id.clone(),
+                                json!({
+                                    "type":"tool_result", "tool_use_id":id, "content":content,
+                                    "is_error":output.is_error,
+                                }),
+                            );
+                            drop(retained);
                             let (preview, collapsed) = output_preview(&output.content);
-                            finished_sink(&QueryEvent::ToolFinished {
-                                id: id.clone(),
-                                name: name.clone(),
-                                content: output.content.clone(),
-                                preview,
-                                collapsed,
-                                is_error: output.is_error,
-                                elapsed_ms: elapsed.as_millis(),
-                            });
+                            if let Some(sink) = &finished_sink {
+                                sink(&QueryEvent::ToolFinished {
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                    content: output.content.clone(),
+                                    preview,
+                                    collapsed,
+                                    is_error: output.is_error,
+                                    elapsed_ms: elapsed.as_millis(),
+                                });
+                            }
                         }
                     }),
                 )
-            });
+            };
             let mut outputs = active_registry
                 .execute_batch_observed_with_ids(
                     &active_tool_context,
                     &execution_inputs,
                     &tool_use_ids,
-                    observer.as_ref(),
+                    Some(&observer),
                 )
                 .await;
             if outputs.iter().any(|output| output.interrupted) {
@@ -1497,7 +1695,11 @@ impl QueryEngine {
     }
 
     pub fn estimated_tokens(&self) -> usize {
-        let messages = estimate_messages(&normalize_for_api(&self.messages));
+        self.estimated_tokens_for(&self.messages)
+    }
+
+    fn estimated_tokens_for(&self, history: &[Message]) -> usize {
+        let messages = estimate_messages(&normalize_for_api(history));
         let system = rough_token_count(&self.effective_system_prompt(), 4);
         let tools = self
             .registry
@@ -1620,167 +1822,143 @@ impl QueryEngine {
     }
 
     pub async fn compact(&mut self, custom_instructions: Option<&str>) -> Result<CompactStats> {
-        self.compact_preserving_suffix(
-            custom_instructions,
-            Vec::new(),
-            None,
-            None,
+        self.compact_range(
             0,
+            self.messages.len(),
+            custom_instructions,
             CompactTrigger::Manual,
         )
         .await
     }
 
-    /// Summarizes the conversation from a selected message boundary onward,
-    /// while preserving the earlier prefix byte-for-byte. This backs the
-    /// interactive rewind selector's provider-neutral "Summarize from here"
-    /// action.
+    /// Summarizes the selected suffix while preserving its preceding history.
     pub async fn compact_from(
         &mut self,
         start: usize,
         custom_instructions: Option<&str>,
     ) -> Result<CompactStats> {
-        let full_messages_before = self.messages.len();
-        if start >= full_messages_before || full_messages_before.saturating_sub(start) < 2 {
+        if start >= self.messages.len() || self.messages.len().saturating_sub(start) < 2 {
             bail!("selected boundary must leave at least two messages to summarize")
         }
-        let full_before_tokens = self.estimated_tokens();
-        let selected = self.messages.split_off(start);
-        let prefix = std::mem::replace(&mut self.messages, selected);
-        let result = self
-            .compact_preserving_suffix(
-                custom_instructions,
-                Vec::new(),
-                Some(full_before_tokens),
-                Some(full_messages_before),
-                start,
-                CompactTrigger::Manual,
-            )
-            .await;
-        let compacted_or_restored = std::mem::take(&mut self.messages);
-        self.messages = prefix;
-        self.messages.extend(compacted_or_restored);
-        result
+        self.compact_range(
+            start,
+            self.messages.len(),
+            custom_instructions,
+            CompactTrigger::Manual,
+        )
+        .await
     }
 
-    async fn compact_preserving_suffix(
+    async fn compact_range(
         &mut self,
+        start: usize,
+        end: usize,
         custom_instructions: Option<&str>,
-        suffix: Vec<Message>,
-        full_before_tokens: Option<usize>,
-        full_messages_before: Option<usize>,
-        preserved_prefix_messages: usize,
         trigger: CompactTrigger,
     ) -> Result<CompactStats> {
         if !self.compact_config.enabled {
-            self.messages.extend(suffix);
             bail!("compaction 已被 HARNESS_DISABLE_COMPACT 禁用")
         }
-        if self.messages.len() < 2 {
-            self.messages.extend(suffix);
+        if start > end || end > self.messages.len() || end - start < 2 {
             bail!("消息不足，至少需要一轮对话才能 compact")
         }
         self.emit(QueryEvent::CompactStarted { trigger });
-        let prefix_messages = self.messages.len();
-        let messages_before =
-            full_messages_before.unwrap_or_else(|| prefix_messages.saturating_add(suffix.len()));
-        let before_tokens = full_before_tokens.unwrap_or_else(|| self.estimated_tokens());
-        let summary = async {
-            self.tool_context
-                .hooks()
-                .run(
-                    "PreCompact",
-                    None,
-                    json!({
-                        "message_count": prefix_messages,
-                        "preserved_message_count": suffix.len(),
-                        "custom_instructions": custom_instructions,
-                    }),
-                    &self.tool_context.cwd(),
-                )
-                .await?;
-
-            let mut summary_history = normalize_for_api(&self.messages);
-            let system = self.effective_system_prompt();
-            let mut size_retries = 0usize;
-            let result = loop {
-                let mut summary_input = summary_history.clone();
-                summary_input.push(Message::user_text(compact_prompt(custom_instructions)));
-                summary_input = normalize_for_api(&summary_input);
-                match self
-                    .client
-                    .messages(
-                        &self.model,
-                        self.max_tokens.min(20_000),
-                        &system,
-                        &summary_input,
-                        &[],
-                        None,
-                    )
-                    .await
-                {
-                    Ok(result) => break result,
-                    Err(error)
-                        if is_size_rejection(&error) && size_retries < MAX_COMPACT_SIZE_RETRIES =>
-                    {
-                        size_retries += 1;
-                        summary_history = truncate_compaction_history(&summary_history)
-                            .context("压缩请求仍超过 endpoint 限制，且没有可安全剥离的旧历史")?;
-                    }
-                    Err(error) => return Err(error),
-                }
-            };
-            if let Some(usage) = &result.response.usage {
-                self.usage.add(usage);
-            }
-            let raw_summary = result
-                .response
-                .content
-                .iter()
-                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-                .filter_map(|block| block.get("text").and_then(Value::as_str))
-                .collect::<String>();
-            if raw_summary.trim().is_empty() {
-                bail!("compact endpoint 返回了空摘要")
-            }
-            Ok(raw_summary)
-        }
-        .await;
-        let raw_summary = match summary {
-            Ok(summary) => summary,
-            Err(error) => {
-                self.messages.extend(suffix);
-                return Err(error);
-            }
-        };
-
-        self.messages = vec![Message::user_text(continuation_message(&raw_summary))];
-        self.messages.extend(suffix);
-        self.compaction_count += 1;
-        let stats = CompactStats {
-            before_tokens,
-            after_tokens: self.estimated_tokens(),
-            messages_before,
-            messages_after: preserved_prefix_messages.saturating_add(self.messages.len()),
-        };
-        let post_hook = self
-            .tool_context
+        let before_tokens = self.estimated_tokens();
+        let messages_before = self.messages.len();
+        self.tool_context
             .hooks()
             .run(
-                "PostCompact",
+                "PreCompact",
                 None,
                 json!({
-                    "before_tokens": stats.before_tokens,
-                    "after_tokens": stats.after_tokens,
-                    "messages_before": stats.messages_before,
-                    "messages_after": stats.messages_after,
+                    "message_count": end - start,
+                    "preserved_message_count": messages_before - end,
+                    "custom_instructions": custom_instructions,
                 }),
                 &self.tool_context.cwd(),
             )
-            .await;
+            .await?;
+
+        // Keep self.messages intact across every await. Dropping compaction
+        // must not drop a moved-out prefix/suffix or commit a half-finished turn.
+        let mut summary_history = normalize_for_api(&self.messages[start..end]);
+        let system = self.effective_system_prompt();
+        let mut size_retries = 0usize;
+        let result = loop {
+            let mut summary_input = summary_history.clone();
+            summary_input.push(Message::user_text(compact_prompt(custom_instructions)));
+            summary_input = normalize_for_api(&summary_input);
+            match self
+                .client
+                .messages(
+                    &self.model,
+                    self.max_tokens.min(20_000),
+                    &system,
+                    &summary_input,
+                    &[],
+                    None,
+                )
+                .await
+            {
+                Ok(result) => break result,
+                Err(error)
+                    if is_size_rejection(&error) && size_retries < MAX_COMPACT_SIZE_RETRIES =>
+                {
+                    size_retries += 1;
+                    summary_history = truncate_compaction_history(&summary_history)
+                        .context("压缩请求仍超过 endpoint 限制，且没有可安全剥离的旧历史")?;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        if let Some(usage) = &result.response.usage {
+            self.usage.add(usage);
+        }
+        if result
+            .response
+            .content
+            .iter()
+            .any(|block| block["type"] == "tool_use")
+            || matches!(
+                result.response.stop_reason.as_deref(),
+                Some("max_tokens" | "length" | "refusal" | "content_filter")
+            )
+        {
+            bail!("compact endpoint 未返回完整的纯文本摘要")
+        }
+        let raw_summary = result
+            .response
+            .content
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect::<String>();
+        if raw_summary.trim().is_empty() {
+            bail!("compact endpoint 返回了空摘要")
+        }
+        let mut next = self.messages[..start].to_vec();
+        next.push(Message::user_text(continuation_message(&raw_summary)));
+        next.extend_from_slice(&self.messages[end..]);
+        let mut stats = CompactStats {
+            before_tokens,
+            after_tokens: self.estimated_tokens_for(&next),
+            messages_before,
+            messages_after: next.len(),
+        };
+        let post_hook = self.tool_context.hooks().run("PostCompact", None, json!({
+            "before_tokens": stats.before_tokens, "after_tokens": stats.after_tokens,
+            "messages_before": stats.messages_before, "messages_after": stats.messages_after,
+        }), &self.tool_context.cwd()).await;
         if let (true, Err(error)) = (self.debug, post_hook) {
             eprintln!("[debug] PostCompact hook failed after compaction: {error:#}");
         }
+        stats.after_tokens = self.estimated_tokens_for(&next);
+        if self.tool_context.agent_depth() == 0 {
+            self.tool_context
+                .rebase_file_history_message_positions(start, end)?;
+        }
+        self.messages = next;
+        self.compaction_count += 1;
         self.emit(QueryEvent::CompactFinished {
             trigger,
             before_tokens: stats.before_tokens,
@@ -1790,21 +1968,8 @@ impl QueryEngine {
     }
 
     async fn compact_prefix(&mut self, prefix_len: usize) -> Result<CompactStats> {
-        if prefix_len < 2 || prefix_len > self.messages.len() {
-            bail!("可压缩历史前缀至少需要两条消息")
-        }
-        let before_tokens = self.estimated_tokens();
-        let messages_before = self.messages.len();
-        let suffix = self.messages.split_off(prefix_len);
-        self.compact_preserving_suffix(
-            None,
-            suffix,
-            Some(before_tokens),
-            Some(messages_before),
-            0,
-            CompactTrigger::Auto,
-        )
-        .await
+        self.compact_range(0, prefix_len, None, CompactTrigger::Auto)
+            .await
     }
 
     fn emit(&self, event: QueryEvent) {

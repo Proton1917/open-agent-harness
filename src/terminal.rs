@@ -139,6 +139,7 @@ struct OutputState {
     status_open: bool,
     status_below_assistant: bool,
     turn_started_at: Option<Instant>,
+    progress_label: String,
     last_turn_duration: Option<Duration>,
     response_chars: usize,
     pending_stream_chars: usize,
@@ -169,6 +170,7 @@ struct ActiveTurnInputFrame {
     bytes: Vec<u8>,
     rows: u16,
     cursor_row: u16,
+    cursor_column: u16,
 }
 
 struct ToolDisplay {
@@ -191,6 +193,7 @@ impl Default for OutputState {
             status_open: false,
             status_below_assistant: false,
             turn_started_at: None,
+            progress_label: "Working".to_owned(),
             last_turn_duration: None,
             response_chars: 0,
             pending_stream_chars: 0,
@@ -499,10 +502,20 @@ impl ConversationUi {
     }
 
     pub fn replace_fullscreen_transcript(&self, lines: &[String]) -> Result<()> {
+        self.progress_epoch.fetch_add(1, Ordering::AcqRel);
         let mut state = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.turn_started_at = None;
+        state.last_turn_duration = None;
+        state.last_turn_usage = SessionUsage::default();
+        state.response_chars = 0;
+        state.pending_stream_chars = 0;
+        state.fullscreen_stream.clear();
+        state.active_tools.clear();
+        state.tool_displays.clear();
+        reset_markdown_stream(&mut state);
         state.fullscreen.clear();
         let empty = lines.len() == 1 && lines[0] == EMPTY_TRANSCRIPT_MESSAGE;
         if !empty {
@@ -526,6 +539,15 @@ impl ConversationUi {
             state.fullscreen_composer_reserve = 1;
             state.fullscreen.set_composer_reserve(1);
             render_fullscreen_locked(&mut state, None)?;
+        }
+        Ok(())
+    }
+
+    pub fn queued_user_input(&self, input: &str) -> Result<()> {
+        if !self.fullscreen_active() {
+            let mut frame = new_inline_frame();
+            print_committed_prompt(&mut frame, input)?;
+            flush_inline_frame(frame)?;
         }
         Ok(())
     }
@@ -809,50 +831,64 @@ impl ConversationUi {
             .prompt_color
             .as_deref()
             .and_then(prompt_color_value)
-            .unwrap_or(Color::Cyan);
-        let mut out = io::stdout().lock();
-        let text_width = width.saturating_sub(5).max(10);
-        let cwd = compact_display_path(cwd, text_width);
+            .unwrap_or(Color::Rgb {
+                r: 210,
+                g: 120,
+                b: 86,
+            });
+        let emblem = if width >= 44 {
+            ["╭───────╮", "│  >_   │", "╰───────╯"]
+        } else {
+            ["", "", ""]
+        };
+        let gutter = if width >= 44 { 14 } else { 2 };
+        let text_width = width.saturating_sub(gutter + 1);
+        let details = [
+            format!("open-agent-harness v{}", env!("CARGO_PKG_VERSION")),
+            format!("{} · {}", model, mode_label(mode)),
+            compact_display_path(cwd, text_width),
+        ];
+        let mut out = new_inline_frame();
         queue!(out, Print(RAW_LINE_END))?;
-        if self.color {
-            queue!(
-                out,
-                SetForegroundColor(accent),
-                SetAttribute(Attribute::Bold)
-            )?;
+        for (index, detail) in details.iter().enumerate() {
+            queue!(out, Print("  "))?;
+            if self.color {
+                queue!(out, SetForegroundColor(accent))?;
+            }
+            if !emblem[index].is_empty() {
+                queue!(out, Print(emblem[index]), Print("   "))?;
+            }
+            if self.color {
+                queue!(
+                    out,
+                    ResetColor,
+                    SetAttribute(if index == 0 {
+                        Attribute::Bold
+                    } else {
+                        Attribute::Dim
+                    })
+                )?;
+            }
+            let detail = visible_line(detail, text_width);
+            if index == 0 && self.color {
+                let version = detail.find(" v").unwrap_or(detail.len());
+                queue!(
+                    out,
+                    Print(&detail[..version]),
+                    SetAttribute(Attribute::Reset),
+                    SetAttribute(Attribute::Dim),
+                    Print(&detail[version..])
+                )?;
+            } else {
+                queue!(out, Print(detail))?;
+            }
+            if self.color {
+                queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
+            }
+            queue!(out, Print(RAW_LINE_END))?;
         }
-        queue!(out, Print("  ◈  "))?;
-        if self.color {
-            queue!(out, ResetColor, SetAttribute(Attribute::Reset))?;
-        }
-        queue!(
-            out,
-            SetAttribute(Attribute::Bold),
-            Print("open-agent-harness"),
-            SetAttribute(Attribute::Reset),
-            Print(format!(" v{}", env!("CARGO_PKG_VERSION"))),
-            Print(RAW_LINE_END)
-        )?;
-        if self.color {
-            queue!(out, SetForegroundColor(Color::DarkGrey))?;
-        }
-        queue!(
-            out,
-            Print("     "),
-            Print(visible_line(
-                &format!("{} · {}", model, mode_label(mode)),
-                text_width,
-            )),
-            Print(RAW_LINE_END),
-            Print("     "),
-            Print(cwd),
-            Print(RAW_LINE_END),
-            Print(RAW_LINE_END)
-        )?;
-        if self.color {
-            queue!(out, ResetColor)?;
-        }
-        out.flush()?;
+        queue!(out, Print(RAW_LINE_END))?;
+        flush_inline_frame(out)?;
         Ok(())
     }
 
@@ -924,6 +960,12 @@ impl ConversationUi {
         {
             progress_label = Some(active_tools_label(&state.active_tools));
         }
+        if let Some(label) = &progress_label {
+            state.progress_label.clone_from(label);
+        } else if matches!(event, QueryEvent::ToolFinished { .. }) && state.active_tools.is_empty()
+        {
+            state.progress_label = "Working".to_owned();
+        }
         apply_fullscreen_event(&mut state, event);
         if state.fullscreen_guard.is_some() {
             if let Some(label) = progress_label.as_deref() {
@@ -938,7 +980,7 @@ impl ConversationUi {
             }
             return;
         }
-        let mut out = io::stdout().lock();
+        let mut out = new_inline_frame();
         let _ = suspend_inline_active_turn_input(&mut out, &mut state);
         match event {
             QueryEvent::TurnStarted => {
@@ -993,55 +1035,52 @@ impl ConversationUi {
             QueryEvent::ToolStarted { name, summary, .. } => {
                 clear_status(&mut out, &mut state);
                 close_assistant(&mut out, &mut state);
-                let summary = single_line(summary, 120);
+                let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns));
+                let available = conversation_content_columns(columns);
+                let label = visible_line(&sanitize_inline(name), available);
+                let _ = queue!(out, Print(message_gutter(assistant_bullet())));
                 if self.color {
-                    let _ = queue!(out, SetForegroundColor(Color::Cyan));
+                    let _ = queue!(out, SetAttribute(Attribute::Bold));
                 }
-                let _ = queue!(out, Print(message_gutter(assistant_bullet())), Print(name));
+                let _ = queue!(out, Print(&label));
                 if self.color {
-                    let _ = queue!(out, ResetColor, SetForegroundColor(Color::DarkGrey));
+                    let _ = queue!(out, SetAttribute(Attribute::Reset));
                 }
                 if !summary.is_empty() {
-                    let _ = queue!(out, Print(" "), Print(summary));
-                }
-                if self.color {
-                    let _ = queue!(out, ResetColor);
+                    let remaining =
+                        available.saturating_sub(UnicodeWidthStr::width(label.as_str()));
+                    let _ = queue!(
+                        out,
+                        Print(visible_line(
+                            &format!("({})", single_line(summary, 4096)),
+                            remaining
+                        ))
+                    );
                 }
                 let _ = queue!(out, Print(RAW_LINE_END));
             }
             QueryEvent::ToolFinished {
-                name,
-                preview,
-                collapsed,
-                is_error,
-                elapsed_ms,
-                ..
+                content, is_error, ..
             } => {
                 clear_status(&mut out, &mut state);
                 close_assistant(&mut out, &mut state);
                 if self.color {
                     let _ = queue!(
                         out,
-                        SetForegroundColor(if *is_error { Color::Red } else { Color::Green })
+                        SetForegroundColor(if *is_error {
+                            Color::Red
+                        } else {
+                            Color::DarkGrey
+                        })
                     );
                 }
-                let symbol = if *is_error { "✗" } else { "✓" };
-                let _ = queue!(out, Print(format!("  ⎿  {symbol} {name} ")));
-                if self.color {
-                    let _ = queue!(out, SetForegroundColor(Color::DarkGrey));
-                }
-                let _ = queue!(out, Print(format_duration(*elapsed_ms)));
-                let preview = single_line(preview, 100);
-                if !preview.is_empty() {
-                    let _ = queue!(out, Print(" · "), Print(preview));
-                }
-                if *collapsed {
-                    let _ = queue!(out, Print(" (Ctrl-O opens transcript)"));
+                let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns));
+                for line in tool_result_lines(content, columns, state.verbose) {
+                    let _ = queue!(out, Print(line), Print(RAW_LINE_END));
                 }
                 if self.color {
                     let _ = queue!(out, ResetColor);
                 }
-                let _ = queue!(out, Print(RAW_LINE_END));
             }
             QueryEvent::CompactStarted { .. } => {
                 clear_status(&mut out, &mut state);
@@ -1113,8 +1152,7 @@ impl ConversationUi {
             }
         }
         let _ = resume_inline_active_turn_input(&mut out, &mut state);
-        let _ = out.flush();
-        drop(out);
+        let _ = flush_inline_frame(out);
         drop(state);
     }
 
@@ -1148,17 +1186,14 @@ impl ConversationUi {
         let elapsed = state
             .turn_started_at
             .map_or(Duration::ZERO, |started| started.elapsed());
-        let show_elapsed = state.verbose || elapsed > Duration::from_secs(30);
         let estimated_tokens = estimated_response_tokens(state.response_chars);
-        let metrics = if show_elapsed {
-            format!(
-                " ({} · ↓ {estimated_tokens} tokens)",
-                format_duration(elapsed.as_millis())
-            )
-        } else {
-            format!(" (↓ {estimated_tokens} tokens)")
-        };
-        let status = format!("{label}…{metrics}");
+        let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns));
+        let status = progress_status(
+            label,
+            elapsed,
+            estimated_tokens,
+            conversation_content_columns(columns),
+        );
         if state.fullscreen_guard.is_some() {
             state
                 .fullscreen
@@ -1166,7 +1201,26 @@ impl ConversationUi {
             let _ = render_fullscreen_locked(&mut state, None);
             return;
         }
-        let mut out = io::stdout().lock();
+        let mut out = new_inline_frame();
+        if state.status_open && state.active_turn_input_inline_drawn {
+            if let Some(input) = &state.active_turn_input {
+                let distance = input.cursor_row.saturating_add(1);
+                let _ = queue!(
+                    out,
+                    cursor::MoveUp(distance),
+                    cursor::MoveToColumn(0),
+                    Clear(ClearType::CurrentLine)
+                );
+                let _ = styled_status_frame(&mut out, self.color, glyph, &status);
+                let _ = queue!(
+                    out,
+                    cursor::MoveDown(distance),
+                    cursor::MoveToColumn(input.cursor_column)
+                );
+                let _ = flush_inline_frame(out);
+                return;
+            }
+        }
         let _ = suspend_inline_active_turn_input(&mut out, &mut state);
         clear_status(&mut out, &mut state);
         let status_below_assistant = state.assistant_open;
@@ -1177,7 +1231,29 @@ impl ConversationUi {
         state.status_open = true;
         state.status_below_assistant = status_below_assistant;
         let _ = resume_inline_active_turn_input(&mut out, &mut state);
-        let _ = out.flush();
+        let _ = flush_inline_frame(out);
+    }
+
+    fn tick_inline_progress(&self) {
+        let (label, frame) = {
+            let state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            let Some(started) = state.turn_started_at else {
+                return;
+            };
+            if state.fullscreen_guard.is_some() || state.active_turn_input_modal_depth > 0 {
+                return;
+            }
+            (
+                state.progress_label.clone(),
+                (started.elapsed().as_millis() / 120) as usize,
+            )
+        };
+        let frames = spinner_frames();
+        self.tick_progress(
+            &label,
+            frames[frame % frames.len()],
+            self.progress_epoch.load(Ordering::Acquire),
+        );
     }
 
     pub fn text_delta(&self, delta: &str) {
@@ -1195,7 +1271,7 @@ impl ConversationUi {
             return;
         }
         self.progress_epoch.fetch_add(1, Ordering::AcqRel);
-        let mut out = io::stdout().lock();
+        let mut out = new_inline_frame();
         let _ = suspend_inline_active_turn_input(&mut out, &mut state);
         clear_status(&mut out, &mut state);
         let mut preview_anchor =
@@ -1219,7 +1295,13 @@ impl ConversationUi {
             let bounded_preview = bounded_markdown_preview(
                 &frame.unstable.lines,
                 columns,
-                rows.saturating_sub(4).max(1),
+                rows.saturating_sub(
+                    state
+                        .active_turn_input
+                        .as_ref()
+                        .map_or(4, |frame| usize::from(frame.rows) + 1),
+                )
+                .max(1),
             );
             let preview_lines = bounded_preview
                 .as_deref()
@@ -1234,7 +1316,7 @@ impl ConversationUi {
             state.markdown_preview_rows = rendered_markdown_rows(preview_lines, columns);
         }
         let _ = resume_inline_active_turn_input(&mut out, &mut state);
-        let _ = out.flush();
+        let _ = flush_inline_frame(out);
     }
 
     pub fn response(&self, text: &str) -> Result<()> {
@@ -1342,14 +1424,23 @@ fn render_active_turn_input_frame(
     hint: &str,
     color: bool,
 ) -> Result<ActiveTurnInputFrame> {
-    let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns).max(1));
+    let (columns, height) = terminal::size().map_or((80, 24), |(columns, rows)| {
+        (usize::from(columns).max(4), usize::from(rows))
+    });
     let prefix = if columns >= 2 { "❯ " } else { "❯" };
     let prefix_width = UnicodeWidthStr::width(prefix);
-    let available = columns.saturating_sub(prefix_width);
+    let available = columns
+        .saturating_sub(prefix_width)
+        .saturating_sub(1)
+        .max(1);
     let cursor_byte = cursor_byte.min(buffer.len());
-    let cursor_grapheme = buffer[..cursor_byte].graphemes(true).count();
-    let (visible, cursor_column, _) =
-        visible_around_cursor_window(buffer, cursor_grapheme, available);
+    let rows = wrapped_input_rows(buffer, available);
+    let cursor_row = wrapped_cursor_row(&rows, cursor_byte);
+    let limit = height.saturating_sub(6).clamp(1, MAX_VISIBLE_INPUT_LINES);
+    let start = cursor_row.saturating_sub(limit - 1);
+    let end = (start + limit).min(rows.len());
+    let visible_rows = end - start;
+    let cursor_column = UnicodeWidthStr::width(&buffer[rows[cursor_row].byte_start..cursor_byte]);
     let rule = "─".repeat(columns.saturating_sub(1));
     let mut bytes = Vec::with_capacity(columns.saturating_mul(10));
     if color {
@@ -1360,34 +1451,45 @@ fn render_active_turn_input_frame(
         cursor::MoveToColumn(0),
         Clear(ClearType::CurrentLine),
         Print(&rule),
-        Print(RAW_LINE_END),
-        Print(prefix)
+        Print(RAW_LINE_END)
     )?;
     if color {
         queue!(bytes, ResetColor)?;
     }
-    if buffer.is_empty() {
-        if color {
-            queue!(bytes, SetForegroundColor(Color::DarkGrey))?;
+    for (index, row) in rows[start..end].iter().enumerate() {
+        queue!(bytes, Print(if index == 0 { prefix } else { "  " }))?;
+        if buffer.is_empty() {
+            if color {
+                queue!(bytes, SetForegroundColor(Color::DarkGrey))?;
+            }
+            queue!(
+                bytes,
+                Print(visible_line("Send a follow-up message", available))
+            )?;
+            if color {
+                queue!(bytes, ResetColor)?;
+            }
+        } else {
+            queue!(bytes, Print(&buffer[row.byte_start..row.byte_end]))?;
         }
-        queue!(bytes, Print(visible_line(hint, available)))?;
-        if color {
-            queue!(bytes, ResetColor)?;
-        }
-    } else {
-        queue!(bytes, Print(visible))?;
+        queue!(bytes, Print(RAW_LINE_END))?;
     }
-    queue!(bytes, Print(RAW_LINE_END))?;
     if color {
         queue!(bytes, SetForegroundColor(Color::DarkGrey))?;
     }
-    queue!(bytes, Print(&rule))?;
+    queue!(
+        bytes,
+        Print(&rule),
+        Print(RAW_LINE_END),
+        Print("  "),
+        Print(visible_line(hint, columns.saturating_sub(4)))
+    )?;
     if color {
         queue!(bytes, ResetColor)?;
     }
     queue!(
         bytes,
-        cursor::MoveUp(1),
+        cursor::MoveUp((visible_rows - (cursor_row - start) + 1) as u16),
         cursor::MoveToColumn(
             prefix_width
                 .saturating_add(cursor_column)
@@ -1398,8 +1500,9 @@ fn render_active_turn_input_frame(
     )?;
     Ok(ActiveTurnInputFrame {
         bytes,
-        rows: 3,
-        cursor_row: 1,
+        rows: (visible_rows + 3) as u16,
+        cursor_row: (cursor_row - start + 1) as u16,
+        cursor_column: prefix_width.saturating_add(cursor_column).min(columns - 1) as u16,
     })
 }
 
@@ -1515,6 +1618,9 @@ fn append_bounded_fullscreen_stream(
     state: &mut OutputState,
     delta: &str,
 ) -> StreamingMarkdownFrame {
+    // Normalize controls, CRLF and tabs in the accumulated Markdown source;
+    // normalizing each chunk independently corrupts split CRLF and code tabs.
+    let frame = state.markdown_stream.append(delta);
     let delta = sanitize_multiline(delta);
     let available = MAX_FULLSCREEN_STREAM_BYTES.saturating_sub(state.fullscreen_stream.len());
     let mut end = available.min(delta.len());
@@ -1522,7 +1628,6 @@ fn append_bounded_fullscreen_stream(
         end = end.saturating_sub(1);
     }
     state.fullscreen_stream.push_str(&delta[..end]);
-    let frame = state.markdown_stream.append(&delta);
     let visible = format!("Assistant · {}", frame.combined().plain_text());
     state.fullscreen.set_streaming_line(Some(&visible));
     frame
@@ -2187,6 +2292,7 @@ pub struct ActiveTurnInput {
     hint: String,
     fullscreen_wheel_epoch: Instant,
     active: bool,
+    last_progress_tick: Instant,
 }
 
 impl ActiveTurnInput {
@@ -2216,6 +2322,7 @@ impl ActiveTurnInput {
             hint: "esc to interrupt".to_owned(),
             fullscreen_wheel_epoch: Instant::now(),
             active: true,
+            last_progress_tick: Instant::now(),
         };
         if let Err(error) = input.redraw() {
             let _ = input.finish();
@@ -2225,8 +2332,19 @@ impl ActiveTurnInput {
     }
 
     pub fn poll(&mut self) -> Result<Option<ActiveTurnAction>> {
+        // A modal owns the shared terminal event reader as well as its rows.
+        // The active composer must never consume its approval/navigation keys.
+        let _reader = match terminal_modal_slot().try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+        };
         for _ in 0..32 {
             if !event::poll(Duration::ZERO)? {
+                if self.last_progress_tick.elapsed() >= Duration::from_millis(120) {
+                    self.ui.tick_inline_progress();
+                    self.last_progress_tick = Instant::now();
+                }
                 return Ok(None);
             }
             let event = event::read()?;
@@ -2273,6 +2391,45 @@ impl ActiveTurnInput {
                     ) =>
                 {
                     return Ok(Some(ActiveTurnAction::ToggleTerminal));
+                }
+                Event::Key(KeyEvent {
+                    code: KeyCode::Enter,
+                    modifiers,
+                    kind: KeyEventKind::Press | KeyEventKind::Repeat,
+                    ..
+                }) if modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+                    if self.buffer.len() < MAX_INPUT_BYTES {
+                        self.buffer.insert(self.cursor_byte, '\n');
+                        self.cursor_byte += 1;
+                        changed = true;
+                    }
+                }
+                Event::Key(KeyEvent {
+                    code: KeyCode::Char('j'),
+                    modifiers,
+                    kind: KeyEventKind::Press | KeyEventKind::Repeat,
+                    ..
+                }) if modifiers.contains(KeyModifiers::CONTROL) => {
+                    if self.buffer.len() < MAX_INPUT_BYTES {
+                        self.buffer.insert(self.cursor_byte, '\n');
+                        self.cursor_byte += 1;
+                        changed = true;
+                    }
+                }
+                Event::Key(KeyEvent {
+                    code: code @ (KeyCode::Up | KeyCode::Down),
+                    kind: KeyEventKind::Press | KeyEventKind::Repeat,
+                    ..
+                }) => {
+                    if let Some(cursor) = move_visual_vertical(
+                        &self.buffer,
+                        self.cursor_byte,
+                        if code == KeyCode::Up { -1 } else { 1 },
+                        composer_text_width(),
+                    ) {
+                        self.cursor_byte = cursor;
+                        changed = true;
+                    }
                 }
                 Event::Key(KeyEvent {
                     code: KeyCode::Enter,
@@ -2377,10 +2534,7 @@ impl ActiveTurnInput {
                     }
                 }
                 Event::Paste(pasted) => {
-                    let pasted = sanitize_paste(&pasted)
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                    let pasted = sanitize_paste(&pasted);
                     if self.buffer.len().saturating_add(pasted.len()) <= MAX_INPUT_BYTES {
                         self.buffer.insert_str(self.cursor_byte, &pasted);
                         self.cursor_byte = self.cursor_byte.saturating_add(pasted.len());
@@ -4304,6 +4458,26 @@ pub fn request_permission(
     loop {
         match event::read()? {
             Event::Key(KeyEvent {
+                code: KeyCode::Char(number @ '1'..='3'),
+                modifiers: KeyModifiers::NONE,
+                kind: KeyEventKind::Press,
+                ..
+            }) => {
+                let index = (number as u8 - b'1') as usize;
+                if index < if session_available { 3 } else { 2 } {
+                    selected = index;
+                    rendered_rows = render_permission_prompt(
+                        &mut out,
+                        &tool,
+                        input,
+                        &summary,
+                        session_available,
+                        selected,
+                        rendered_rows,
+                    )?;
+                }
+            }
+            Event::Key(KeyEvent {
                 code: KeyCode::Char('y' | 'Y'),
                 modifiers,
                 kind: KeyEventKind::Press,
@@ -4436,6 +4610,9 @@ fn render_permission_prompt(
     selected: usize,
     previous_rows: usize,
 ) -> Result<usize> {
+    let target = out;
+    let mut frame = new_inline_frame();
+    let out = &mut frame;
     if previous_rows > 0 {
         erase_permission_prompt(out, previous_rows)?;
     } else {
@@ -4478,7 +4655,7 @@ fn render_permission_prompt(
             queue!(out, Print(RAW_LINE_END))?;
         }
     }
-    out.flush()?;
+    write_inline_frame(target, frame)?;
     Ok(lines.len())
 }
 
@@ -4504,6 +4681,10 @@ fn finish_permission_prompt(
     outcome: &str,
 ) -> Result<()> {
     erase_permission_prompt(out, rendered_rows)?;
+    if outcome.starts_with("Allowed") {
+        out.flush()?;
+        return Ok(());
+    }
     queue!(
         out,
         Print(format!("  {outcome}")),
@@ -4525,19 +4706,22 @@ fn permission_prompt_lines(
     let columns = columns.max(20);
     let content_width = columns;
     let mut lines = Vec::new();
-    let title = visible_line(&format!(" {tool} permission "), columns.saturating_sub(2));
-    let border_fill =
-        "─".repeat(columns.saturating_sub(2 + UnicodeWidthStr::width(title.as_str())));
     lines.push(PermissionPromptLine {
-        text: format!("╭─{title}{border_fill}"),
+        text: "─".repeat(columns.saturating_sub(1)),
         kind: PermissionPromptLineKind::Border,
     });
-    lines.push(PermissionPromptLine {
-        text: "  Permission required".to_owned(),
-        kind: PermissionPromptLineKind::Title,
-    });
-    let input_description = input.get("description").and_then(Value::as_str);
-    if !summary.is_empty() && input_description != Some(summary) {
+    push_permission_wrapped(
+        &mut lines,
+        &format!("{tool} · Permission required"),
+        "  ",
+        "  ",
+        content_width,
+        PermissionPromptLineKind::Title,
+    );
+    let already_shown = input
+        .as_object()
+        .is_some_and(|fields| fields.values().any(|value| value.as_str() == Some(summary)));
+    if !summary.is_empty() && !already_shown {
         push_permission_wrapped(
             &mut lines,
             summary,
@@ -4622,7 +4806,7 @@ fn permission_prompt_lines(
         let marker = if index == selected { "❯" } else { " " };
         push_permission_wrapped(
             &mut lines,
-            &format!("{label} · {description}"),
+            &format!("{}. {label} · {description}", index + 1),
             &format!("  {marker} "),
             "    ",
             content_width,
@@ -7119,7 +7303,7 @@ impl RenderedInput {
                 ThemePreset::Auto
                 | ThemePreset::Dark
                 | ThemePreset::DarkAnsi
-                | ThemePreset::NoColor => Color::Cyan,
+                | ThemePreset::NoColor => Color::Reset,
             });
         let muted = match theme {
             ThemePreset::Dark | ThemePreset::DarkDaltonized | ThemePreset::DarkAnsi => Color::Grey,
@@ -8249,6 +8433,75 @@ fn print_committed_prompt(out: &mut impl Write, text: &str) -> Result<()> {
     Ok(())
 }
 
+fn new_inline_frame() -> Vec<u8> {
+    let mut frame = Vec::with_capacity(1024);
+    if synchronized_output_supported() {
+        frame.extend_from_slice(SYNC_OUTPUT_START);
+    }
+    frame
+}
+
+fn flush_inline_frame(frame: Vec<u8>) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    write_inline_frame(&mut out, frame)
+}
+
+fn write_inline_frame(out: &mut impl Write, mut frame: Vec<u8>) -> io::Result<()> {
+    if frame.starts_with(SYNC_OUTPUT_START) {
+        frame.extend_from_slice(SYNC_OUTPUT_END);
+    }
+    out.write_all(&frame)?;
+    out.flush()
+}
+
+fn tool_result_lines(content: &str, columns: usize, verbose: bool) -> Vec<String> {
+    const MAX_PREVIEW_CHARS: usize = 16 * 1024;
+    let source = content.chars().take(MAX_PREVIEW_CHARS).collect::<String>();
+    let bounded = source.len() < content.len();
+    let text = sanitize_paste(&source);
+    let text = text.trim_end();
+    let text = if text.is_empty() { "(No output)" } else { text };
+    let columns = columns.max(1);
+    let prefix = visible_line("  ⎿  ", columns.saturating_sub(1));
+    let indent = " ".repeat(UnicodeWidthStr::width(prefix.as_str()));
+    let width = columns
+        .saturating_sub(indent.len())
+        .saturating_sub(1)
+        .max(1);
+    let rows = wrapped_input_rows(text, width);
+    let limit = if verbose {
+        24
+    } else if rows.len() == 4 && !bounded {
+        4
+    } else {
+        3
+    };
+    let mut lines = rows
+        .iter()
+        .take(limit)
+        .enumerate()
+        .map(|(index, row)| {
+            format!(
+                "{}{}",
+                if index == 0 { &prefix } else { &indent },
+                visible_line(&text[row.byte_start..row.byte_end], width)
+            )
+        })
+        .collect::<Vec<_>>();
+    if rows.len() > limit || bounded {
+        let remaining = if bounded {
+            "more output".to_owned()
+        } else {
+            format!("{} more lines", rows.len() - limit)
+        };
+        lines.push(format!(
+            "{indent}{}",
+            visible_line(&format!("… {remaining} · Ctrl-O to expand"), width)
+        ));
+    }
+    lines
+}
+
 fn clear_status(out: &mut impl Write, state: &mut OutputState) {
     if state.status_open {
         let _ = queue!(out, Print("\r"), Clear(ClearType::CurrentLine));
@@ -8463,9 +8716,14 @@ fn styled_status_frame(
     label: &str,
 ) -> io::Result<()> {
     if color {
-        queue!(out, SetForegroundColor(Color::DarkGrey))?;
+        queue!(out, SetForegroundColor(Color::Blue))?;
     }
-    queue!(out, Print(message_gutter(glyph)), Print(label))?;
+    let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns));
+    queue!(
+        out,
+        Print(message_gutter(glyph)),
+        Print(visible_line(label, conversation_content_columns(columns)))
+    )?;
     if color {
         queue!(out, ResetColor)?;
     }
@@ -8536,6 +8794,25 @@ fn estimated_response_tokens(response_chars: usize) -> usize {
     response_chars.saturating_add(2) / 4
 }
 
+fn progress_status(label: &str, elapsed: Duration, tokens: usize, width: usize) -> String {
+    let metrics = format!(
+        "({} · ↓ {tokens} tokens)",
+        format_duration(elapsed.as_millis())
+    );
+    let metrics_width = UnicodeWidthStr::width(metrics.as_str());
+    if metrics_width >= width {
+        return visible_line(&format!("↓ {tokens} tokens"), width);
+    }
+    let label_width = width.saturating_sub(metrics_width + 1);
+    if label_width == 0 {
+        return metrics;
+    }
+    format!(
+        "{} {metrics}",
+        visible_line(&format!("{label}…"), label_width)
+    )
+}
+
 fn visible_line(value: &str, limit: usize) -> String {
     let value = sanitize_inline(value);
     if UnicodeWidthStr::width(value.as_str()) <= limit {
@@ -8581,55 +8858,6 @@ fn visible_tail_line(value: &str, limit: usize) -> String {
         output.push_str(grapheme);
     }
     output
-}
-
-#[cfg(test)]
-fn visible_around_cursor(value: &str, cursor: usize, limit: usize) -> (String, usize) {
-    let (visible, column, _) = visible_around_cursor_window(value, cursor, limit);
-    (visible, column)
-}
-
-fn visible_around_cursor_window(
-    value: &str,
-    cursor: usize,
-    limit: usize,
-) -> (String, usize, usize) {
-    if limit == 0 {
-        return (String::new(), 0, 0);
-    }
-    let graphemes = value.graphemes(true).collect::<Vec<_>>();
-    let cursor = cursor.min(graphemes.len());
-    let right_reserve = graphemes
-        .get(cursor)
-        .map(|grapheme| UnicodeWidthStr::width(*grapheme))
-        .unwrap_or_default()
-        .min(limit);
-    let left_limit = limit.saturating_sub(right_reserve);
-    let mut start = cursor;
-    let mut cursor_width = 0usize;
-    while start > 0 {
-        let width = UnicodeWidthStr::width(graphemes[start - 1]);
-        if cursor_width.saturating_add(width) > left_limit {
-            break;
-        }
-        start -= 1;
-        cursor_width = cursor_width.saturating_add(width);
-    }
-    let mut end = start;
-    let mut rendered_width = 0usize;
-    while end < graphemes.len() {
-        let width = UnicodeWidthStr::width(graphemes[end]);
-        if rendered_width.saturating_add(width) > limit {
-            break;
-        }
-        rendered_width = rendered_width.saturating_add(width);
-        end += 1;
-    }
-    let byte_start = graphemes[..start]
-        .iter()
-        .map(|grapheme| grapheme.len())
-        .sum();
-    (graphemes[start..end].concat(), cursor_width, byte_start)
 }
 
 fn queue_text_with_selection(
@@ -8771,7 +8999,10 @@ fn strip_ansi_sequences(value: &str) -> String {
                     index += 1;
                 }
             }
-            Some(_) => index += 1,
+            Some(byte) if byte.is_ascii() => index += 1,
+            // An incomplete escape before Unicode must not consume only the
+            // first byte of its UTF-8 encoding. Drop ESC and preserve the text.
+            Some(_) => {}
             None => {}
         }
     }
@@ -8958,6 +9189,48 @@ fn mode_label(mode: PermissionMode) -> &'static str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn active_composer_yields_event_reader_to_permission_dialogs() {
+        let _modal = terminal_modal_slot().lock().unwrap();
+        let mut input = ActiveTurnInput {
+            ui: ConversationUi {
+                inner: Arc::new(Mutex::new(OutputState::default())),
+                progress_epoch: Arc::new(AtomicU64::new(0)),
+                color: false,
+            },
+            raw_guard: None,
+            buffer: "draft".to_owned(),
+            cursor_byte: 5,
+            hint: String::new(),
+            fullscreen_wheel_epoch: Instant::now(),
+            active: false,
+            last_progress_tick: Instant::now(),
+        };
+        assert_eq!(input.poll().unwrap(), None);
+        assert_eq!(input.buffer, "draft");
+    }
+
+    #[test]
+    fn tool_results_preserve_multiline_output_and_bound_the_fold() {
+        assert_eq!(
+            tool_result_lines("one\ntwo\nthree\nfour", 80, false),
+            ["  ⎿  one", "     two", "     three", "     four"]
+        );
+        let folded = tool_result_lines("one\ntwo\nthree\nfour\nfive", 80, false);
+        assert_eq!(&folded[..3], ["  ⎿  one", "     two", "     three"]);
+        assert!(folded[3].contains("2 more lines"));
+        for columns in [8, 20, 80] {
+            let lines =
+                tool_result_lines("\u{1b}[31m中文👩‍💻\u{1b}[0m\n\tsecond line", columns, false);
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| UnicodeWidthStr::width(line.as_str()) < columns)
+            );
+            assert!(!lines.join("\n").contains('\u{1b}'));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn terminal_disconnect_probe_detects_hangup_without_consuming_input() {
@@ -8990,9 +9263,12 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(rendered.starts_with("╭─ Bash permission"), "{rendered}");
+        assert!(
+            rendered.contains("Bash · Permission required"),
+            "{rendered}"
+        );
         assert!(rendered.contains("Do you want to proceed?"), "{rendered}");
-        assert!(rendered.contains("❯ Yes · allow once"), "{rendered}");
+        assert!(rendered.contains("❯ 1. Yes · allow once"), "{rendered}");
         assert!(rendered.contains("Esc deny"), "{rendered}");
         assert!(!rendered.contains("Proposed action"), "{rendered}");
         assert!(!rendered.contains("{\"command\""), "{rendered}");
@@ -9204,6 +9480,17 @@ mod tests {
         let narrow = prompt_footer_line("  ? for shortcuts", Some(123), 20);
         assert_eq!(UnicodeWidthStr::width(narrow.as_str()), 20);
         assert!(narrow.contains("tokens") || narrow.ends_with('…'));
+
+        for width in [18, 24, 40, 80] {
+            let status = progress_status(
+                "Running several tools with long names",
+                Duration::from_secs(7),
+                175,
+                width,
+            );
+            assert!(status.contains("↓ 175 tokens"), "{status:?}");
+            assert!(UnicodeWidthStr::width(status.as_str()) <= width);
+        }
     }
 
     #[test]
@@ -9223,11 +9510,27 @@ mod tests {
     }
 
     #[test]
+    fn paste_preserves_unicode_after_incomplete_escape_sequences() {
+        for text in ["\u{1b}中文", "\u{1b}👩‍💻", "\u{1b}é", "\u{1b}界tail"] {
+            assert_eq!(sanitize_paste(text), text.trim_start_matches('\u{1b}'));
+        }
+        assert_eq!(sanitize_paste("a\u{1b}[31m中\u{1b}[0mz"), "a中z");
+    }
+
+    #[test]
+    fn streamed_markdown_preserves_crlf_and_code_tabs_across_deltas() {
+        let mut state = OutputState::default();
+        for delta in ["```text\r", "\n\t中文\r", "\n```\r\n"] {
+            append_bounded_fullscreen_stream(&mut state, delta);
+        }
+        assert_eq!(state.markdown_stream.finish().plain_text(), "    中文");
+    }
+
+    #[test]
     fn long_status_is_bounded() {
         assert_eq!(visible_line("abcdefgh", 5), "abcd…");
         assert_eq!(visible_line("你好世界", 5), "你好…");
         assert_eq!(single_line("a\n b\t c", 20), "a b c");
-        assert_eq!(visible_around_cursor("abcdefgh", 7, 5), ("defgh".into(), 4));
         assert_eq!(sanitize_inline("safe\u{1b}[2Jtext"), "safe�[2Jtext");
         assert_eq!(sanitize_multiline("a\nb\u{7}"), "a\nb�");
         assert_eq!(
@@ -9238,7 +9541,6 @@ mod tests {
             sanitize_paste("open\u{1b}]8;;opaque-target\u{7}link\u{1b}]8;;\u{1b}\\"),
             "openlink"
         );
-        assert_eq!(visible_around_cursor("a界b", 2, 4), ("a界b".into(), 3));
 
         let lines = bounded_error_lines("first\nsecond\u{1b}[2J");
         assert_eq!(lines, ["first", "second�[2J"]);
@@ -9310,13 +9612,42 @@ mod tests {
         let frame = render_active_turn_input_frame("", 0, "esc to interrupt", false).unwrap();
         let rendered = String::from_utf8(frame.bytes).unwrap();
 
-        assert_eq!(frame.rows, 3);
+        assert_eq!(frame.rows, 4);
         assert_eq!(frame.cursor_row, 1);
-        assert_eq!(rendered.matches(RAW_LINE_END).count(), 2);
+        assert_eq!(rendered.matches(RAW_LINE_END).count(), 3);
         assert!(rendered.matches('─').count() >= 2, "{rendered:?}");
-        assert!(rendered.contains("❯ esc to interrupt"), "{rendered:?}");
+        assert!(
+            rendered.contains("❯ Send a follow-up message"),
+            "{rendered:?}"
+        );
+        assert!(rendered.contains("\r\n  esc to interrupt"), "{rendered:?}");
         assert!(!rendered.contains("\u{1b}7"), "{rendered:?}");
         assert!(!rendered.contains("\u{1b}8"), "{rendered:?}");
+    }
+
+    #[test]
+    fn multiline_active_composer_restores_the_status_anchor() {
+        let mut state = OutputState {
+            status_open: true,
+            ..OutputState::default()
+        };
+        let mut bytes = b"Working".to_vec();
+        state.active_turn_input =
+            Some(render_active_turn_input_frame("", 0, "esc", false).unwrap());
+        resume_inline_active_turn_input(&mut bytes, &mut state).unwrap();
+        for text in ["line one\nline two", ""] {
+            suspend_inline_active_turn_input(&mut bytes, &mut state).unwrap();
+            state.active_turn_input =
+                Some(render_active_turn_input_frame(text, text.len(), "esc", false).unwrap());
+            resume_inline_active_turn_input(&mut bytes, &mut state).unwrap();
+        }
+        suspend_inline_active_turn_input(&mut bytes, &mut state).unwrap();
+        clear_status(&mut bytes, &mut state);
+        bytes.extend_from_slice(b"Done");
+        let mut terminal = vt100::Parser::new(24, 80, 100);
+        terminal.process(&bytes);
+        let rendered = terminal.screen().contents();
+        assert_eq!(rendered.trim(), "Done", "{rendered}");
     }
 
     #[test]

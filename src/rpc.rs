@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
     process::Stdio,
     sync::{
-        Arc,
+        Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -16,7 +16,7 @@ use tokio::{
     process::{Child, ChildStdin, Command},
     sync::{Mutex, broadcast, oneshot},
     task::JoinHandle,
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 
 use crate::process::{
@@ -28,9 +28,39 @@ const MAX_RPC_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RPC_HEADER_BYTES: usize = 16 * 1024;
 const MAX_RPC_STDERR_BYTES: usize = 64 * 1024;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const MAX_PENDING_RPC_REQUESTS: usize = 128;
 
-type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<std::result::Result<Value, String>>>>>;
+type Pending = Arc<StdMutex<HashMap<String, oneshot::Sender<std::result::Result<Value, String>>>>>;
 type SharedWriter = Arc<Mutex<Option<ChildStdin>>>;
+
+struct PendingRequest {
+    pending: Pending,
+    key: String,
+}
+
+impl Drop for PendingRequest {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.key);
+    }
+}
+
+struct PartialWrite {
+    closed: Arc<AtomicBool>,
+    process_tree: ProcessTreeGuard,
+    armed: bool,
+}
+
+impl Drop for PartialWrite {
+    fn drop(&mut self) {
+        if self.armed {
+            self.closed.store(true, Ordering::Release);
+            self.process_tree.terminate();
+        }
+    }
+}
 
 struct ReaderLoopState {
     framing: RpcFraming,
@@ -41,6 +71,7 @@ struct ReaderLoopState {
     label: String,
     server_request_handler: Option<RpcServerRequestHandler>,
     process_tree: ProcessTreeGuard,
+    request_timeout: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +141,7 @@ impl StdioRpcClient {
         let stdout = child.stdout.take().context("无法打开 RPC stdout")?;
         let stderr_pipe = child.stderr.take().context("无法打开 RPC stderr")?;
         let writer = Arc::new(Mutex::new(Some(stdin)));
-        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(StdMutex::new(HashMap::new()));
         let stderr = Arc::new(Mutex::new(VecDeque::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let (events, _) = broadcast::channel(128);
@@ -126,6 +157,7 @@ impl StdioRpcClient {
                 label: config.label.clone(),
                 server_request_handler: config.server_request_handler,
                 process_tree: process_tree.clone(),
+                request_timeout: config.request_timeout,
             },
         ));
         let stderr_task = tokio::spawn(drain_stderr(stderr_pipe, Arc::clone(&stderr)));
@@ -166,30 +198,54 @@ impl StdioRpcClient {
         if self.closed.load(Ordering::Acquire) {
             bail!("{} RPC process 已关闭", self.label)
         }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if id == u64::MAX {
-            bail!("{} RPC request id 已耗尽", self.label)
-        }
+        let deadline = Instant::now()
+            .checked_add(request_timeout)
+            .context("RPC timeout 超出计时范围")?;
+        let id = self
+            .next_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| anyhow::anyhow!("{} RPC request id 已耗尽", self.label))?;
         let mut message = json!({"jsonrpc": "2.0", "id": id, "method": method});
         if let Some(params) = params {
             message["params"] = params;
         }
         let (sender, receiver) = oneshot::channel();
-        self.pending
-            .lock()
-            .await
-            .insert(id_key(&json!(id))?, sender);
-        if let Err(error) = write_message(&self.writer, self.framing, &message).await {
-            self.pending.lock().await.remove(&id_key(&json!(id))?);
-            return Err(error).with_context(|| format!("发送 {method} RPC request 失败"));
+        let key = id_key(&json!(id))?;
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if pending.len() >= MAX_PENDING_RPC_REQUESTS {
+                bail!("RPC pending request 超过 {MAX_PENDING_RPC_REQUESTS} 个限制")
+            }
+            pending.insert(key.clone(), sender);
         }
+        let _pending = PendingRequest {
+            pending: Arc::clone(&self.pending),
+            key,
+        };
 
-        match timeout(request_timeout, receiver).await {
-            Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err(error))) => bail!("{error}"),
-            Ok(Err(_)) => bail!("{} RPC process 在响应前关闭", self.label),
+        match timeout_at(deadline, async {
+            write_message(
+                &self.writer,
+                self.framing,
+                &message,
+                &self.closed,
+                &self.process_tree,
+            )
+            .await
+            .with_context(|| format!("发送 {method} RPC request 失败"))?;
+            match receiver.await {
+                Ok(Ok(value)) => Ok(value),
+                Ok(Err(error)) => bail!("{error}"),
+                Err(_) => bail!("{} RPC process 在响应前关闭", self.label),
+            }
+        })
+        .await
+        {
+            Ok(result) => result,
             Err(_) => {
-                self.pending.lock().await.remove(&id_key(&json!(id))?);
                 self.cancel_request(id).await;
                 bail!(
                     "{} RPC request {method} 超过 {}ms timeout",
@@ -208,9 +264,19 @@ impl StdioRpcClient {
         if let Some(params) = params {
             message["params"] = params;
         }
-        write_message(&self.writer, self.framing, &message)
-            .await
-            .with_context(|| format!("发送 {method} RPC notification 失败"))
+        timeout(
+            self.request_timeout,
+            write_message(
+                &self.writer,
+                self.framing,
+                &message,
+                &self.closed,
+                &self.process_tree,
+            ),
+        )
+        .await
+        .context("RPC notification 发送超时")?
+        .with_context(|| format!("发送 {method} RPC notification 失败"))
     }
 
     async fn cancel_request(&self, id: u64) {
@@ -221,7 +287,11 @@ impl StdioRpcClient {
             ),
             RpcFraming::ContentLength => ("$/cancelRequest", json!({"id": id})),
         };
-        let _ = self.notify(method, Some(params)).await;
+        let _ = timeout(
+            Duration::from_millis(100),
+            self.notify(method, Some(params)),
+        )
+        .await;
     }
 
     pub async fn stderr_excerpt(&self) -> String {
@@ -237,12 +307,19 @@ impl StdioRpcClient {
             return;
         }
         self.closed.store(true, Ordering::Release);
-        self.writer.lock().await.take();
+        match timeout(SHUTDOWN_GRACE, self.writer.lock()).await {
+            Ok(mut writer) => {
+                writer.take();
+            }
+            Err(_) => {
+                self.process_tree.terminate();
+                self.writer.lock().await.take();
+            }
+        }
         fail_pending(
             &self.pending,
             format!("{} RPC process 正在关闭", self.label),
-        )
-        .await;
+        );
 
         let mut child = self.child.lock().await;
         if child.try_wait().ok().flatten().is_none() {
@@ -302,6 +379,7 @@ where
         label,
         server_request_handler,
         process_tree,
+        request_timeout,
     } = state;
     let outcome = async {
         while let Some(message) = read_message(&mut reader, framing, MAX_RPC_MESSAGE_BYTES).await? {
@@ -328,7 +406,12 @@ where
                         },
                         |result| json!({"jsonrpc": "2.0", "id": id, "result": result}),
                     );
-                    write_message(&writer, framing, &response).await?;
+                    timeout(
+                        request_timeout,
+                        write_message(&writer, framing, &response, &closed, &process_tree),
+                    )
+                    .await
+                    .context("RPC server-request reply 发送超时")??;
                 }
                 continue;
             }
@@ -336,7 +419,11 @@ where
                 bail!("{label} RPC response 缺少 id")
             };
             let key = id_key(id)?;
-            let Some(sender) = pending.lock().await.remove(&key) else {
+            let Some(sender) = pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&key)
+            else {
                 continue;
             };
             let result = response_result(&message, &label);
@@ -352,7 +439,7 @@ where
         || format!("{label} RPC stdout 已关闭"),
         |error| format!("{error:#}"),
     );
-    fail_pending(&pending, reason).await;
+    fail_pending(&pending, reason);
 }
 
 fn response_result(message: &Value, label: &str) -> std::result::Result<Value, String> {
@@ -383,10 +470,10 @@ fn response_result(message: &Value, label: &str) -> std::result::Result<Value, S
     }
 }
 
-async fn fail_pending(pending: &Pending, reason: String) {
+fn fail_pending(pending: &Pending, reason: String) {
     let senders = pending
         .lock()
-        .await
+        .unwrap_or_else(|error| error.into_inner())
         .drain()
         .map(|(_, sender)| sender)
         .collect::<Vec<_>>();
@@ -403,12 +490,27 @@ fn id_key(id: &Value) -> Result<String> {
     }
 }
 
-async fn write_message(writer: &SharedWriter, framing: RpcFraming, message: &Value) -> Result<()> {
+async fn write_message(
+    writer: &SharedWriter,
+    framing: RpcFraming,
+    message: &Value,
+    closed: &Arc<AtomicBool>,
+    process_tree: &ProcessTreeGuard,
+) -> Result<()> {
     let encoded = encode_message(message, framing)?;
     let mut writer = writer.lock().await;
+    if closed.load(Ordering::Acquire) {
+        bail!("RPC stdin 已关闭")
+    }
     let writer = writer.as_mut().context("RPC stdin 已关闭")?;
+    let mut partial = PartialWrite {
+        closed: Arc::clone(closed),
+        process_tree: process_tree.clone(),
+        armed: true,
+    };
     writer.write_all(&encoded).await?;
     writer.flush().await?;
+    partial.armed = false;
     Ok(())
 }
 
@@ -650,6 +752,100 @@ mod tests {
         .unwrap();
         let response = client.request("ping", None).await.unwrap();
         assert_eq!(response, json!({"scrubbed":true}));
+        client.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    async fn idle_rpc() -> (StdioRpcClient, tempfile::TempDir) {
+        let temp = tempfile::tempdir().unwrap();
+        let client = StdioRpcClient::spawn(StdioRpcConfig {
+            label: "idle fixture".into(),
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), "sleep 30".into()],
+            env: BTreeMap::new(),
+            cwd: temp.path().to_owned(),
+            framing: RpcFraming::Newline,
+            request_timeout: Duration::from_secs(1),
+            server_request_handler: None,
+        })
+        .await
+        .unwrap();
+        (client, temp)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_request_releases_its_pending_slot() {
+        let (client, _temp) = idle_rpc().await;
+        assert!(
+            timeout(Duration::from_millis(100), client.request("wait", None))
+                .await
+                .is_err()
+        );
+        let count = client.pending.lock().unwrap().len();
+        let remains_open = !client.closed.load(Ordering::Acquire);
+        client.shutdown().await;
+        assert_eq!(count, 0, "cancelled request leaked its sender");
+        assert!(
+            remains_open,
+            "cancelling a reply wait unnecessarily closed the server"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn request_timeout_includes_a_blocked_stdin_write() {
+        let (client, _temp) = idle_rpc().await;
+        let result = timeout(
+            Duration::from_secs(1),
+            client.request_with_timeout(
+                "large",
+                Some(json!({"data":"x".repeat(1024 * 1024)})),
+                Duration::from_millis(100),
+            ),
+        )
+        .await;
+        let closed = client.closed.load(Ordering::Acquire);
+        client.shutdown().await;
+        assert!(
+            result.is_ok(),
+            "RPC ignored its deadline while writing stdin"
+        );
+        assert!(result.unwrap().is_err());
+        assert!(
+            closed,
+            "partial RPC frame left a reusable corrupted transport"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rpc_pending_capacity_and_id_exhaustion_fail_closed() {
+        let (client, _temp) = idle_rpc().await;
+        for index in 0..MAX_PENDING_RPC_REQUESTS {
+            let (sender, _receiver) = oneshot::channel();
+            client
+                .pending
+                .lock()
+                .unwrap()
+                .insert(format!("fixture:{index}"), sender);
+        }
+        let error = client.request("overflow", None).await.unwrap_err();
+        assert!(error.to_string().contains("pending request"));
+        client.pending.lock().unwrap().clear();
+        client.next_id.store(u64::MAX, Ordering::Relaxed);
+        for _ in 0..2 {
+            assert!(
+                client
+                    .request("exhausted", None)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("耗尽")
+            );
+        }
+        assert_eq!(client.next_id.load(Ordering::Relaxed), u64::MAX);
+        assert!(client.pending.lock().unwrap().is_empty());
         client.shutdown().await;
     }
 }

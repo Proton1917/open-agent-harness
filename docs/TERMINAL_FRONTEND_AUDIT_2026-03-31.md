@@ -14,6 +14,12 @@ job-control recovery, and keyboard/input cleanup. They are implementation
 pattern references, not additional authorities for product behavior or UI
 parity. All three reference trees remain read-only.
 
+Inventory coverage and passing unit tests do not establish visual or interaction
+parity. Frontend acceptance also exercises complete workflows through real PTYs
+and reconstructs their visible cells and scrollback with an independent VT100
+parser. Layout, frame ownership, modal input, and continuation are evaluated
+together; the inventory's zero-pending count is not a screenshot comparison.
+
 This project independently implements the generally useful, provider-neutral
 behavior in Rust. It does not copy source structure, React/Ink components,
 prompts, wording, assets, brand identity, account flows, telemetry, hosted
@@ -30,8 +36,8 @@ The frontend comparison is grounded principally in these source files:
 - `src/components/PromptInput/PromptInput.tsx`, `inputPaste.ts`, and the input
   buffer/history hooks for editing, history, paste references, mode changes,
   attachments, suggestions, and model selection.
-- `src/components/CondensedLogo.tsx`, `AssistantTextMessage.tsx`,
-  `SpinnerAnimationRow.tsx`, and `PromptInputFooterLeftSide.tsx` for compact
+- `src/components/LogoV2/CondensedLogo.tsx`, `messages/AssistantTextMessage.tsx`,
+  `Spinner/SpinnerAnimationRow.tsx`, and `PromptInput/PromptInputFooterLeftSide.tsx` for compact
   startup hierarchy, conversation glyphs, live response-length feedback, and
   default/active-turn footer states.
 - `src/utils/suggestions/commandSuggestions.ts` and `src/commands.ts` for slash
@@ -75,6 +81,13 @@ The frontend comparison is grounded principally in these source files:
 - `/clear` archives the old conversation and creates a new resumable session.
   `/resume` searches compatible sessions across registered worktrees and shows
   bounded title/tag/color/worktree previews before switching in process.
+  Discovery remains anchored to the saved launch directory after shell cwd
+  changes. The active entry stays visible with a current marker; selecting it
+  again keeps the loaded history. Invalid selectors, malformed transcripts,
+  missing saved directories, and invalid branch titles return to the composer.
+  Restore preflight does not change the active worktree, and conversation
+  replacement clears stale streaming and usage display state. Real PTY checks
+  cover resume/branch/clear/rewind round trips and saved cwd restoration.
 - `/rename`, `/tag`, and `/branch` use strict private metadata. `/tag` toggles
   the same tag off, matching the source command semantics.
 - `/rewind` selects a real message boundary and supports code plus conversation,
@@ -84,7 +97,9 @@ The frontend comparison is grounded principally in these source files:
 - `/btw` runs a tool-free contextual side question without blocking or mutating
   the main transcript. During an active model turn, a bounded raw-mode composer
   keeps `/btw` immediate and queues at most eight ordinary follow-up inputs;
-  its side snapshot includes the active user message. The same operation uses
+  its side snapshot includes the active user message. The active composer also
+  preserves pasted line breaks and supports modified-Enter/Ctrl-J multiline
+  input, with interruption hints below the input border. The same operation uses
   a dedicated bounded stream-JSON control lane, so it does not wait behind the
   main turn. `/copy` and `/export` expose bounded public answer text without
   private reasoning or silent overwrite.
@@ -110,8 +125,12 @@ The frontend comparison is grounded principally in these source files:
   the composer and assistant rows use distinct `❯` and platform-appropriate
   bullet glyphs. While a response streams, the spinner uses the source-shaped
   platform/Ghostty glyph sequence in a 120 ms forward-and-reverse cycle and
-  shows `round(response characters / 4)` estimated output tokens from the
-  first request tick. Running task rows use the source-shaped play marker. At
+  uses `round(response characters / 4)` for estimated output tokens. Elapsed
+  time and counts are visible in ordinary short turns as well as verbose mode;
+  progress is blue and preserves the count when long labels need truncation.
+  Inline animation updates only its own
+  status row while the composer is unchanged. Running task rows use the
+  source-shaped play marker. At
   turn completion the idle footer reconciles to provider `output_tokens` when
   available and otherwise retains the bounded estimate. A transport-successful
   Messages stream that ends with `stop_reason=refusal` but no text or tool call
@@ -170,9 +189,10 @@ The frontend comparison is grounded principally in these source files:
 - A real-PTY prompt-suggestion fixture delays one response until after typing,
   proves the stale generation stays hidden, then proves re-arming, Enter
   acceptance, tool-free registration, and delivery into the next main request.
-- A real-PTY stream fixture sends two text deltas 700 ms apart and proves the
-  visible count advances from two to six estimated tokens before completion,
-  then reconciles to the endpoint's exact seven output tokens.
+- A real-PTY stream fixture releases two text deltas at explicit checkpoints
+  and proves the blue visible count advances from two to six estimated tokens
+  within the first few seconds, then reconciles to the endpoint's exact seven
+  output tokens.
 - Completed interactive turns arm one bounded idle-notification timer. Any
   terminal event or next scheduled/submitted prompt cancels it; a real-PTY
   regression proves cancellation and re-arming. Delivery supports sanitized

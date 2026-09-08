@@ -4,7 +4,7 @@ use std::{
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -101,6 +101,93 @@ pub struct FileHistory {
     directory: PathBuf,
     enabled: bool,
     transaction_lock: Arc<Mutex<()>>,
+    // Clones share the live owner; only a later owner may recover orphaned work.
+    _owner: Option<Arc<HistoryOwner>>,
+}
+
+#[derive(Debug)]
+struct HistoryOwner(fs::File);
+
+impl Drop for HistoryOwner {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+impl HistoryOwner {
+    fn acquire(directory: &Path) -> Result<(Arc<Self>, bool)> {
+        let file = open_history_lock(directory, ".owner.lock")?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok((Arc::new(Self(file)), true)),
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                acquire_history_file_lock(&file, true)?;
+                Ok((Arc::new(Self(file)), false))
+            }
+            Err(error) => Err(error).context("file-history owner lock 失败"),
+        }
+    }
+}
+
+struct HistoryTransaction<'a> {
+    _local: std::sync::MutexGuard<'a, ()>,
+    file: Option<fs::File>,
+}
+
+impl Drop for HistoryTransaction<'_> {
+    fn drop(&mut self) {
+        if let Some(file) = &self.file {
+            let _ = fs2::FileExt::unlock(file);
+        }
+    }
+}
+
+fn open_history_lock(directory: &Path, name: &str) -> Result<fs::File> {
+    let path = directory.join(name);
+    if fs::symlink_metadata(&path)
+        .is_ok_and(|metadata| !metadata.is_file() || metadata.file_type().is_symlink())
+    {
+        bail!("file-history lock 必须是普通文件")
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        bail!("file-history lock 必须是普通文件")
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+fn acquire_history_file_lock(file: &fs::File, shared: bool) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        let result = if shared {
+            fs2::FileExt::try_lock_shared(file)
+        } else {
+            fs2::FileExt::try_lock_exclusive(file)
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+                    && started.elapsed() < Duration::from_secs(2) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error).context("file-history 正被另一个操作使用"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +248,24 @@ struct PreparedChange {
 }
 
 impl FileHistory {
+    fn lock_transaction(&self) -> Result<HistoryTransaction<'_>> {
+        let local = self
+            .transaction_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let file = if self.enabled {
+            let file = open_history_lock(&self.directory, ".manifest.lock")?;
+            acquire_history_file_lock(&file, false)?;
+            Some(file)
+        } else {
+            None
+        };
+        Ok(HistoryTransaction {
+            _local: local,
+            file,
+        })
+    }
+
     /// Creates per-session history below `~/.open-agent-harness/file-history`.
     pub fn create(workspace: &Path, session_id: Uuid, enabled: bool) -> Result<Self> {
         let workspace = canonical_workspace(workspace)?;
@@ -205,6 +310,7 @@ impl FileHistory {
     ) -> Result<Self> {
         let project = ensure_private_child(&storage_root, &workspace_key(&workspace))?;
         let directory = ensure_private_child(&project, &session_id.to_string())?;
+        let (owner, first_owner) = HistoryOwner::acquire(&directory)?;
         ensure_private_child(&directory, "blobs")?;
         let history = Self {
             session_id,
@@ -213,9 +319,16 @@ impl FileHistory {
             directory,
             enabled: true,
             transaction_lock: Arc::new(Mutex::new(())),
+            _owner: Some(Arc::clone(&owner)),
         };
         let _ = history.load_manifest()?;
-        history.recover_orphaned_transactions()?;
+        if first_owner {
+            history.recover_orphaned_transactions()?;
+            // Windows locks cannot be converted in place. No new work starts
+            // until this constructor holds the shared live-owner lease.
+            fs2::FileExt::unlock(&owner.0)?;
+            acquire_history_file_lock(&owner.0, true)?;
+        }
         Ok(history)
     }
 
@@ -227,6 +340,7 @@ impl FileHistory {
             directory: PathBuf::new(),
             enabled: false,
             transaction_lock: Arc::new(Mutex::new(())),
+            _owner: None,
         }
     }
 
@@ -240,10 +354,7 @@ impl FileHistory {
     /// remains fail-closed: a later external edit is never overwritten.
     fn recover_orphaned_transactions(&self) -> Result<()> {
         let active = {
-            let _transaction = self
-                .transaction_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _transaction = self.lock_transaction()?;
             self.load_manifest()?
                 .checkpoints
                 .iter()
@@ -267,12 +378,45 @@ impl FileHistory {
         Ok(())
     }
 
+    pub(crate) fn message_positions(&self) -> Result<BTreeMap<Uuid, usize>> {
+        Ok(self
+            .checkpoints()?
+            .into_iter()
+            .filter(|checkpoint| checkpoint.boundary == CheckpointBoundary::UserMessage)
+            .map(|checkpoint| (checkpoint.id, checkpoint.message_count))
+            .collect())
+    }
+
+    pub(crate) fn set_message_positions(&self, positions: &BTreeMap<Uuid, usize>) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let _transaction = self.lock_transaction()?;
+        let mut manifest = self.load_manifest()?;
+        let mut changed = false;
+        for checkpoint in &mut manifest.checkpoints {
+            if checkpoint.boundary == CheckpointBoundary::UserMessage {
+                if let Some(position) = positions.get(&checkpoint.id) {
+                    changed |= checkpoint.message_count != *position;
+                    checkpoint.message_count = *position;
+                }
+            }
+        }
+        if changed {
+            self.write_manifest(&manifest)?;
+        }
+        Ok(())
+    }
+
     pub fn workspace(&self) -> &Path {
         &self.workspace
     }
 
     pub fn relocate(&self, workspace: &Path) -> Result<Self> {
         let workspace = canonical_workspace(workspace)?;
+        if workspace == self.workspace {
+            return Ok(self.clone());
+        }
         if !self.enabled {
             return Ok(Self::disabled(workspace, self.session_id));
         }
@@ -313,10 +457,7 @@ impl FileHistory {
                 status: CheckpointStatus::Active,
             });
         }
-        let _transaction = self
-            .transaction_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _transaction = self.lock_transaction()?;
         let mut manifest = self.load_manifest()?;
         if let Some(existing) = manifest.checkpoints.iter().find(|entry| entry.id == id) {
             if existing.boundary != boundary
@@ -375,10 +516,7 @@ impl FileHistory {
         if !self.enabled {
             return Ok(());
         }
-        let _transaction = self
-            .transaction_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _transaction = self.lock_transaction()?;
         let mut manifest = self.load_manifest()?;
         let relative = self.relative_path(path)?;
         let checkpoint_index = manifest
@@ -424,10 +562,7 @@ impl FileHistory {
         if bytes.len() as u64 > MAX_FILE_BYTES {
             bail!("修改后状态超过 {MAX_FILE_BYTES} 字节限制")
         }
-        let _transaction = self
-            .transaction_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _transaction = self.lock_transaction()?;
         let mut manifest = self.load_manifest()?;
         let checkpoint = manifest
             .checkpoints
@@ -460,10 +595,7 @@ impl FileHistory {
         if !self.enabled {
             return Ok(());
         }
-        let _transaction = self
-            .transaction_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _transaction = self.lock_transaction()?;
         let mut manifest = self.load_manifest()?;
         let checkpoint = manifest
             .checkpoints
@@ -478,10 +610,7 @@ impl FileHistory {
         if !self.enabled {
             return Ok(Vec::new());
         }
-        let _transaction = self
-            .transaction_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _transaction = self.lock_transaction()?;
         Ok(self
             .load_manifest()?
             .checkpoints
@@ -494,10 +623,7 @@ impl FileHistory {
         if !self.enabled {
             return Ok(false);
         }
-        let _transaction = self
-            .transaction_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _transaction = self.lock_transaction()?;
         Ok(self
             .load_manifest()?
             .checkpoints
@@ -509,10 +635,7 @@ impl FileHistory {
         if !self.enabled {
             return Ok(false);
         }
-        let _transaction = self
-            .transaction_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _transaction = self.lock_transaction()?;
         Ok(self
             .load_manifest()?
             .checkpoints
@@ -526,10 +649,7 @@ impl FileHistory {
         if !self.enabled {
             return Ok(DiffStats::default());
         }
-        let _transaction = self
-            .transaction_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _transaction = self.lock_transaction()?;
         let manifest = self.load_manifest()?;
         let changes = self.prepare_changes(&manifest, checkpoint_id)?;
         let mut stats = DiffStats::default();
@@ -559,10 +679,7 @@ impl FileHistory {
         if !self.enabled {
             return Ok(());
         }
-        let _transaction = self
-            .transaction_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _transaction = self.lock_transaction()?;
         let manifest = self.load_manifest()?;
         self.prepare_changes(&manifest, checkpoint_id)?;
         Ok(())
@@ -574,10 +691,7 @@ impl FileHistory {
         if !self.enabled {
             return Ok(RewindReport::default());
         }
-        let _transaction = self
-            .transaction_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _transaction = self.lock_transaction()?;
         let manifest = self.load_manifest()?;
         let changes = self.prepare_changes(&manifest, checkpoint_id)?;
         let mut report = RewindReport::default();
@@ -607,10 +721,7 @@ impl FileHistory {
         if !self.enabled {
             return Ok(RewindReport::default());
         }
-        let _transaction = self
-            .transaction_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _transaction = self.lock_transaction()?;
         let mut manifest = self.load_manifest()?;
         let checkpoint_index = manifest
             .checkpoints
@@ -657,10 +768,7 @@ impl FileHistory {
         if !self.enabled {
             return Ok(());
         }
-        let _transaction = self
-            .transaction_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _transaction = self.lock_transaction()?;
         let mut manifest = self.load_manifest()?;
         let checkpoint_index = manifest
             .checkpoints
@@ -689,10 +797,7 @@ impl FileHistory {
         if !self.enabled {
             return Ok(());
         }
-        let _transaction = self
-            .transaction_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _transaction = self.lock_transaction()?;
         let mut manifest = self.load_manifest()?;
         let checkpoint = manifest
             .checkpoints
@@ -714,10 +819,7 @@ impl FileHistory {
         if new_session_id == self.session_id {
             bail!("file-history fork 必须使用新的 session id")
         }
-        let _transaction = self
-            .transaction_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _transaction = self.lock_transaction()?;
         let destination = Self::create_in_canonical(
             self.workspace.clone(),
             new_session_id,
@@ -1678,6 +1780,82 @@ mod tests {
     }
 
     #[test]
+    fn separately_opened_histories_serialize_manifest_updates() {
+        let workspace = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let session = Uuid::new_v4();
+        let first =
+            FileHistory::create_in(workspace.path(), session, storage.path(), true).unwrap();
+        let second =
+            FileHistory::create_in(workspace.path(), session, storage.path(), true).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let workers = [first.clone(), second]
+            .into_iter()
+            .map(|history| {
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let mut ids = Vec::new();
+                    for position in 0..16 {
+                        barrier.wait();
+                        let id = Uuid::new_v4();
+                        history
+                            .checkpoint(id, CheckpointBoundary::UserMessage, position)
+                            .unwrap();
+                        history.finish_transaction(id).unwrap();
+                        ids.push(id);
+                    }
+                    ids
+                })
+            })
+            .collect::<Vec<_>>();
+        let expected = workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect::<BTreeSet<_>>();
+        let actual = first
+            .checkpoints()
+            .unwrap()
+            .into_iter()
+            .map(|checkpoint| checkpoint.id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn reopening_a_live_history_never_recovers_its_active_transaction() {
+        let workspace = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let file = workspace.path().join("live.txt");
+        fs::write(&file, "before").unwrap();
+        let history = FileHistory::create_in(workspace.path(), id, storage.path(), true).unwrap();
+        let checkpoint = Uuid::new_v4();
+        history
+            .checkpoint(checkpoint, CheckpointBoundary::UserMessage, 0)
+            .unwrap();
+        history.track_before_edit(checkpoint, &file).unwrap();
+        history
+            .expect_after_edit(checkpoint, &file, b"live edit")
+            .unwrap();
+        fs::write(&file, "live edit").unwrap();
+        let reopened = FileHistory::create_in(workspace.path(), id, storage.path(), true).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "live edit");
+        let owner = history.clone();
+        drop(history);
+        let joined = FileHistory::create_in(workspace.path(), id, storage.path(), true).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "live edit");
+        drop(joined);
+        drop(reopened);
+        drop(owner);
+        let recovered = FileHistory::create_in(workspace.path(), id, storage.path(), true).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "before");
+        assert_eq!(
+            checkpoint_status(&recovered, checkpoint),
+            CheckpointStatus::RolledBack
+        );
+    }
+
+    #[test]
     fn reopen_rolls_back_an_orphaned_active_transaction() {
         let workspace = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
@@ -1754,13 +1932,22 @@ mod tests {
             .expect_after_edit(checkpoint, &path, b"transaction-write")
             .unwrap();
         fs::write(&path, "external-write").unwrap();
+        let manifest_path = history.manifest_path();
+        drop(history);
 
         let error =
             FileHistory::create_in(workspace.path(), session_id, storage.path(), true).unwrap_err();
         assert!(error.to_string().contains("无法安全"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "external-write");
+        let manifest: Manifest = serde_json::from_slice(&fs::read(manifest_path).unwrap()).unwrap();
         assert_eq!(
-            checkpoint_status(&history, checkpoint),
+            super::checkpoint_status(
+                manifest
+                    .checkpoints
+                    .iter()
+                    .find(|entry| entry.id == checkpoint)
+                    .unwrap()
+            ),
             CheckpointStatus::RollbackConflict
         );
     }
@@ -2116,9 +2303,15 @@ mod tests {
         }
         fs::write(&path, "second").unwrap();
         history.validate_rollback(second).unwrap_err();
-
+        let manifest_path = history.manifest_path();
+        drop(history);
         assert!(FileHistory::create_in(workspace.path(), session, storage.path(), true).is_err());
-        let checkpoints = history.checkpoints().unwrap();
+        let manifest: Manifest = serde_json::from_slice(&fs::read(manifest_path).unwrap()).unwrap();
+        let checkpoints = manifest
+            .checkpoints
+            .iter()
+            .map(super::checkpoint_info)
+            .collect::<Vec<_>>();
         let second = checkpoints
             .iter()
             .find(|checkpoint| checkpoint.id == second)

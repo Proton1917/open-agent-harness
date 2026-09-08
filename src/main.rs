@@ -111,7 +111,7 @@ use open_agent_harness::{
     },
     web_tools::configure_web,
     workspace_search::{WorkspaceSearchItem, WorkspaceSearchProvider},
-    worktree::{RepositoryWorktree, configure_worktree, same_repository_worktrees},
+    worktree::{RepositoryWorktree, configure_worktree, same_repository_worktrees_at},
 };
 
 fn main() {
@@ -1268,10 +1268,10 @@ async fn run(
             )
             .await?;
             let content = expand_explicit_file_mentions(&engine, prompt).await?;
-            let result = engine
-                .run_turn_content_interruptible(content)
-                .await?
-                .ok_or(CliInterrupted)?;
+            let Some(result) = engine.run_turn_content_interruptible(content).await? else {
+                persist_interrupted_turn(&store, &mut engine)?;
+                return Err(CliInterrupted.into());
+            };
             persist_turn(&store, &engine, &result)?;
             print_result(&cli, &engine, &store, &result, control_handle.as_ref())?;
             emit_prompt_suggestion(
@@ -1313,7 +1313,7 @@ async fn run(
     }
 
     let mut active_store = store.clone();
-    let mut active_file_histories = session_file_histories.clone();
+    let mut active_file_histories = session_file_histories;
     // Keep panel ownership process-local: two terminals may resume the same
     // conversation and must never share or kill one another's tmux server.
     let mut terminal_panel = TerminalPanel::new(Uuid::new_v4());
@@ -1329,7 +1329,8 @@ async fn run(
                 ui.set_tui_mode(TuiMode::Fullscreen)?;
             }
             ui.banner(
-                &engine.model,
+                model_options.iter().find(|option| option.value == engine.model)
+                    .map_or(engine.model.as_str(), |option| option.display_name.as_str()),
                 &command_context.cwd(),
                 active_store.id,
                 engine.permission_mode(),
@@ -1418,6 +1419,7 @@ async fn run(
             let input = if let Some(prompt) = initial.take() {
                 prompt
             } else if let Some(prompt) = queued_interactive_inputs.pop_front() {
+                if enhanced_terminal { ui.queued_user_input(&prompt)?; }
                 prompt
             } else {
                 match command_context.take_scheduled_prompt()? {
@@ -2405,32 +2407,37 @@ async fn run(
                         );
                         continue;
                     }
-                    let sessions = match session_state_root.as_ref() {
-                        Some(root) => SessionStore::list_in(active_store.cwd(), root, 100)?,
-                        None => SessionStore::list(active_store.cwd(), 100)?,
-                    };
-                    let generated_title = title
-                        .trim()
-                        .is_empty()
-                        .then(|| unique_branch_title(&engine.messages, &sessions));
-                    let title = generated_title.as_deref().or_else(|| Some(title.trim()));
                     let original_session_id = active_store.id;
-                    let (next_store, history) = active_store.fork_from_with_title(
-                        Some(engine.messages.len()),
-                        title,
-                        true,
-                    )?;
-                    let next_histories = active_file_histories
-                        .iter()
-                        .map(|history| history.fork(next_store.id))
-                        .collect::<Result<Vec<_>>>()?;
-                    command_context.set_file_histories(next_histories.clone())?;
+                    let prepared = (|| -> Result<_> {
+                        let sessions = match session_state_root.as_ref() {
+                            Some(root) => SessionStore::list_in(active_store.cwd(), root, 100)?,
+                            None => SessionStore::list(active_store.cwd(), 100)?,
+                        };
+                        let generated_title = title.trim().is_empty()
+                            .then(|| unique_branch_title(&engine.messages, &sessions));
+                        let title = generated_title.as_deref().or_else(|| Some(title.trim()));
+                        let (next_store, history) = active_store.fork_from_with_title(
+                            Some(engine.messages.len()), title, true,
+                        )?;
+                        let next_histories = active_file_histories.iter()
+                            .map(|history| history.fork(next_store.id))
+                            .collect::<Result<Vec<_>>>()?;
+                        let color = next_store.color()?;
+                        command_context.set_file_histories(next_histories.clone())?;
+                        Ok((next_store, history, next_histories, color))
+                    })();
+                    let (next_store, history, next_histories, branch_color) = match prepared {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            eprintln!("Branch failed; current conversation unchanged: {error:#}");
+                            continue;
+                        }
+                    };
                     install_session_state_recorders(&command_context, &next_store);
                     engine.clear();
                     engine.messages = history;
                     active_store = next_store;
                     active_file_histories = next_histories;
-                    let branch_color = active_store.color()?;
                     editor.set_prompt_color(branch_color.as_deref())?;
                     ui.set_prompt_color(branch_color.as_deref())?;
                     editor.seed_history(conversation_prompt_history(&engine.messages));
@@ -2925,18 +2932,20 @@ async fn run(
                         eprintln!("Resume unavailable while background tasks are running; stop them first.");
                         continue;
                     }
-                    let candidates = resume_session_candidates(
+                    let candidates = match resume_session_candidates(
                         &command_context,
                         &active_store,
                         session_state_root.as_ref(),
                     )
-                    .await?;
-                    let selectable_sessions = candidates
-                        .iter()
-                        .filter(|candidate| candidate.summary.id != active_store.id)
-                        .collect::<Vec<_>>();
+                    .await {
+                        Ok(candidates) => candidates,
+                        Err(error) => {
+                            eprintln!("Resume failed; current conversation unchanged: {error:#}");
+                            continue;
+                        }
+                    };
                     let selected = if argument.trim().is_empty() {
-                        if selectable_sessions.is_empty() {
+                        if candidates.is_empty() {
                             println!("No persisted sessions are available for this workspace.");
                             continue;
                         }
@@ -2948,7 +2957,7 @@ async fn run(
                             )?;
                             continue;
                         }
-                        let options = selectable_sessions
+                        let options = candidates
                             .iter()
                             .map(|candidate| {
                                 let session = &candidate.summary;
@@ -2965,7 +2974,11 @@ async fn run(
                                     .unwrap_or("worktree");
                                 ModelOption {
                                     value: session.id.to_string(),
-                                    display_name: label,
+                                    display_name: if session.id == active_store.id {
+                                        format!("(current) {label}")
+                                    } else {
+                                        label
+                                    },
                                     description: format!(
                                         "{} · {workspace} · {} bytes · modified {}{}{}{}{}",
                                         session.id,
@@ -2996,7 +3009,7 @@ async fn run(
                             .collect::<Vec<_>>();
                         match select_searchable_option(
                             &options,
-                            "",
+                            &active_store.id.to_string(),
                             "Resume conversation",
                             "Type to search titles, tags, previews, or ids. Enter resumes; Escape keeps this conversation.",
                         )? {
@@ -3008,7 +3021,13 @@ async fn run(
                             .iter()
                             .map(|candidate| candidate.summary.clone())
                             .collect::<Vec<_>>();
-                        resolve_session_selector(&sessions, argument.trim())?
+                        match resolve_session_selector(&sessions, argument.trim()) {
+                            Ok(id) => id,
+                            Err(error) => {
+                                eprintln!("Resume failed; current conversation unchanged: {error:#}");
+                                continue;
+                            }
+                        }
                     };
                     if selected == active_store.id {
                         println!("Session {} is already active.", selected);
@@ -3018,7 +3037,7 @@ async fn run(
                         .iter()
                         .find(|candidate| candidate.summary.id == selected)
                         .context("selected session is no longer available")?;
-                    let (next_store, history) = match session_state_root.as_ref() {
+                    let loaded = match session_state_root.as_ref() {
                         Some(root) => SessionStore::resume_in(
                             &candidate.workspace.cwd,
                             selected,
@@ -3026,47 +3045,60 @@ async fn run(
                             true,
                         ),
                         None => SessionStore::resume(&candidate.workspace.cwd, selected, true),
-                    }?;
-                    if let Some(restored) = worktree
-                        .restore_session(&next_store.workspace_state())
-                        .await?
-                    {
-                        command_context
-                            .switch_workspace(restored.cwd, restored.root)
-                            .await?;
-                    } else if candidate.workspace.cwd != active_store.cwd() {
-                        command_context
-                            .switch_workspace(
-                                candidate.workspace.cwd.clone(),
-                                candidate.workspace.root.clone(),
-                            )
-                            .await?;
+                    };
+                    let (next_store, history) = match loaded {
+                        Ok(loaded) => loaded,
+                        Err(error) => {
+                            eprintln!("Resume failed; current conversation unchanged: {error:#}");
+                            continue;
+                        }
+                    };
+                    let prepared = async {
+                        let restore = worktree.prepare_session_restore(&next_store.workspace_state()).await?;
+                        let (mut next_cwd, mut next_root) = restore.workspace()
+                            .map(|workspace| (workspace.cwd.clone(), workspace.root.clone()))
+                            .unwrap_or_else(|| (candidate.workspace.cwd.clone(), candidate.workspace.root.clone()));
+                        let mut roots = command_context.trusted_roots();
+                        if !roots.contains(&next_root) { roots.push(next_root.clone()); }
+                        if let Some(current) = next_store.current_cwd_state() {
+                            (next_cwd, next_root) = ToolContext::resolve_persisted_cwd(
+                                &roots, &current.root_key, &current.cwd,
+                            )?;
+                        }
+                        let next_histories = roots.into_iter().map(|root| {
+                            create_file_history(&cli, &root, next_store.id, session_state_root.as_ref())
+                        }).collect::<Result<Vec<_>>>()?;
+                        let color = next_store.color()?;
+                        Ok::<_, anyhow::Error>((restore, next_cwd, next_root, next_histories, color))
+                    }.await;
+                    let (restore, next_cwd, next_root, next_histories, resumed_color) = match prepared {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            eprintln!("Resume failed; current conversation unchanged: {error:#}");
+                            continue;
+                        }
+                    };
+                    let previous_cwd = command_context.cwd();
+                    let previous_root = command_context.workspace_root();
+                    let applied = async {
+                        command_context.switch_workspace(next_cwd, next_root).await?;
+                        command_context.set_file_histories(next_histories.clone())
+                    }.await;
+                    if let Err(error) = applied {
+                        command_context.switch_workspace(previous_cwd, previous_root).await
+                            .context("Resume failed and the previous workspace could not be restored")?;
+                        command_context.set_file_histories(active_file_histories.clone())
+                            .context("Resume failed and the previous file history could not be restored")?;
+                        eprintln!("Resume failed; current conversation unchanged: {error:#}");
+                        continue;
                     }
-                    if let Some(current) = next_store.current_cwd_state() {
-                        command_context
-                            .restore_persisted_cwd(&current.root_key, &current.cwd)
-                            .await?;
-                    }
+                    worktree.commit_session_restore(restore).await;
                     ui.set_trusted_roots(command_context.trusted_roots());
-                    let next_histories = command_context
-                        .trusted_roots()
-                        .into_iter()
-                        .map(|root| {
-                            create_file_history(
-                                &cli,
-                                &root,
-                                next_store.id,
-                                session_state_root.as_ref(),
-                            )
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    command_context.set_file_histories(next_histories.clone())?;
                     install_session_state_recorders(&command_context, &next_store);
                     engine.clear();
                     engine.messages = history;
                     active_store = next_store;
                     active_file_histories = next_histories;
-                    let resumed_color = active_store.color()?;
                     editor.set_prompt_color(resumed_color.as_deref())?;
                     ui.set_prompt_color(resumed_color.as_deref())?;
                     editor.seed_history(conversation_prompt_history(&engine.messages));
@@ -3485,7 +3517,10 @@ async fn run(
                         cli.debug,
                     );
                 }
-                Ok(None) => continue,
+                Ok(None) => {
+                    persist_interrupted_turn(&active_store, &mut engine)?;
+                    continue;
+                }
                 Err(error) if !enhanced_terminal => eprintln!("Error: {error:#}"),
                 Err(_) => {}
             }
@@ -3586,6 +3621,13 @@ fn persist_turn(
     }
 }
 
+fn persist_interrupted_turn(store: &SessionStore, engine: &mut QueryEngine) -> Result<()> {
+    if let Some(result) = engine.take_interrupted_turn() {
+        persist_turn(store, engine, &result)?;
+    }
+    Ok(())
+}
+
 async fn drain_print_scheduled_prompts(
     cli: &Cli,
     engine: &mut QueryEngine,
@@ -3605,10 +3647,10 @@ async fn drain_print_scheduled_prompts(
         let prompt =
             resolve_extension_input(prompt, context, metadata.commands, metadata.hooks).await?;
         let content = expand_explicit_file_mentions(engine, prompt).await?;
-        let result = engine
-            .run_turn_content_interruptible(content)
-            .await?
-            .ok_or(CliInterrupted)?;
+        let Some(result) = engine.run_turn_content_interruptible(content).await? else {
+            persist_interrupted_turn(store, engine)?;
+            return Err(CliInterrupted.into());
+        };
         persist_turn(store, engine, &result)?;
         print_result(cli, engine, store, &result, control)?;
         emit_prompt_suggestion(
@@ -5268,6 +5310,7 @@ async fn execute_control_turn(
             return Ok(());
         }
         Ok(None) => {
+            persist_interrupted_turn(store, engine)?;
             emit_json_line(
                 Some(handle),
                 &json!({
@@ -7161,7 +7204,7 @@ async fn resume_session_candidates(
         .filter(|root| current_cwd.starts_with(root))
         .max_by_key(|root| root.components().count())
         .unwrap_or_else(|| current_cwd.clone());
-    let worktrees = same_repository_worktrees(context)
+    let worktrees = same_repository_worktrees_at(context, &current_cwd)
         .await
         .unwrap_or_else(|_| {
             vec![RepositoryWorktree {

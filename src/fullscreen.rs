@@ -15,7 +15,7 @@ const ANSI_HOME: &str = "\x1b[H";
 const ANSI_CLEAR_LINE: &str = "\x1b[2K";
 const ANSI_RESET: &str = "\x1b[0m";
 const ANSI_HEADER: &str = "\x1b[1;36m";
-const ANSI_DIM: &str = "\x1b[2m";
+const ANSI_STATUS: &str = "\x1b[94m";
 const ANSI_SELECTION: &str = "\x1b[7m";
 const ANSI_PILL: &str = "\x1b[1;30;46m";
 const EMPTY_TRANSCRIPT_MESSAGE: &str = "Transcript is empty.";
@@ -821,7 +821,7 @@ impl FullscreenState {
 
         if layout.status_rows == 1 {
             let status = self.status.as_deref().unwrap_or_default();
-            rendered_rows.push(styled_plain_row(status, self.columns, ANSI_DIM));
+            rendered_rows.push(styled_plain_row(status, self.columns, ANSI_STATUS));
         }
 
         for index in 0..layout.composer_rows {

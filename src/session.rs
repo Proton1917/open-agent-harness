@@ -4,7 +4,7 @@ use std::{
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -36,6 +36,51 @@ const SESSION_COLORS: &[&str] = &[
 const SESSION_METADATA_VERSION: u8 = 1;
 const REDACTED_SECRET: &str = "[secret-redacted]";
 const REDACTED_PATH: &str = "[absolute-path-redacted]";
+
+struct TranscriptLock(fs::File);
+
+impl TranscriptLock {
+    fn acquire(transcript: &Path) -> Result<Self> {
+        let path = transcript.with_extension("lock");
+        if fs::symlink_metadata(&path)
+            .is_ok_and(|metadata| !metadata.is_file() || metadata.file_type().is_symlink())
+        {
+            bail!("transcript lock 必须是普通文件")
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            bail!("transcript lock 必须是普通文件")
+        }
+        let started = Instant::now();
+        loop {
+            match fs2::FileExt::try_lock_exclusive(&file) {
+                Ok(()) => return Ok(Self(file)),
+                Err(error)
+                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+                        && started.elapsed() < Duration::from_secs(2) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error).context("transcript 正被另一个操作使用"),
+            }
+        }
+    }
+}
+
+impl Drop for TranscriptLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
@@ -608,6 +653,7 @@ impl SessionStore {
             write_lock: Arc::new(Mutex::new(())),
         };
         if enabled {
+            let source_metadata = read_session_metadata(&self.file, self.id)?;
             destination.write_history_with_workspaces(
                 &messages,
                 &message_workspaces,
@@ -616,7 +662,7 @@ impl SessionStore {
             let mut metadata = SessionMetadata::new(destination.id);
             metadata.title = title;
             metadata.parent_session_id = Some(self.id);
-            if let Some(source) = read_session_metadata(&self.file, self.id)? {
+            if let Some(source) = source_metadata {
                 metadata.color = source.color;
                 metadata.tag = source.tag;
                 metadata.agent_setting = source.agent_setting;
@@ -800,10 +846,7 @@ impl SessionStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.enabled {
             let record = Record::from_state(self.id, &next, None, false, None);
-            let mut file = open_private_transcript(&self.file)?;
-            let mut size = file.metadata()?.len();
-            append_record(&mut file, &record, &mut size)?;
-            file.flush()?;
+            append_records(&self.file, &[record])?;
         }
         *self
             .workspace
@@ -855,10 +898,7 @@ impl SessionStore {
         });
         if self.enabled {
             let record = Record::from_state(self.id, &workspace, next.as_ref(), false, None);
-            let mut file = open_private_transcript(&self.file)?;
-            let mut size = file.metadata()?.len();
-            append_record(&mut file, &record, &mut size)?;
-            file.flush()?;
+            append_records(&self.file, &[record])?;
         }
         *self
             .current_cwd
@@ -870,14 +910,67 @@ impl SessionStore {
     /// Atomically truncates the persisted history to `message_count` messages.
     /// This is the storage primitive used by rewind/resume-at-message flows.
     pub fn truncate_history(&self, message_count: usize) -> Result<Vec<Message>> {
-        let mut messages = self.load_history()?;
-        if message_count > messages.len() {
-            bail!("截断位置 {message_count} 超过会话长度 {}", messages.len())
+        let _write = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.file.as_os_str().is_empty() || !self.file.exists() {
+            if message_count != 0 {
+                bail!("截断位置超过空会话长度")
+            }
+            return Ok(Vec::new());
         }
-        messages.truncate(message_count);
+        let metadata = fs::symlink_metadata(&self.file)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            bail!("transcript 必须是普通文件")
+        }
+        let _lock = TranscriptLock::acquire(&self.file)?;
+        let loaded = load_transcript_locked(&self.file)?;
+        if message_count > loaded.messages.len() {
+            bail!(
+                "截断位置 {message_count} 超过会话长度 {}",
+                loaded.messages.len()
+            )
+        }
+        let (workspace, cwd) = if message_count == 0 {
+            (loaded.boundary_workspace, loaded.boundary_current_cwd)
+        } else {
+            (
+                loaded.message_workspaces[message_count - 1].clone(),
+                loaded.message_current_cwds[message_count - 1].clone(),
+            )
+        };
+        let messages = loaded.messages[..message_count].to_vec();
         if self.enabled {
-            self.write_history(&messages)?;
+            let mut contents = Vec::new();
+            if messages.is_empty() {
+                append_record_bytes(
+                    &mut contents,
+                    &Record::from_state(self.id, &workspace, cwd.as_ref(), true, None),
+                )?;
+            }
+            for (index, message) in messages.iter().enumerate() {
+                append_record_bytes(
+                    &mut contents,
+                    &Record::from_state(
+                        self.id,
+                        &loaded.message_workspaces[index],
+                        loaded.message_current_cwds[index].as_ref(),
+                        index == 0,
+                        Some(message.clone()),
+                    ),
+                )?;
+            }
+            replace_private_transcript_locked(&self.file, &contents)?;
         }
+        *self
+            .workspace
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = workspace;
+        *self
+            .current_cwd
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = cwd;
         Ok(messages)
     }
 
@@ -894,20 +987,19 @@ impl SessionStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let workspace = self.workspace_state();
         let current_cwd = self.current_cwd_state();
-        let mut file = open_private_transcript(&self.file)?;
-        let mut size = file.metadata()?.len();
-        for message in messages {
-            let record = Record::from_state(
-                self.id,
-                &workspace,
-                current_cwd.as_ref(),
-                false,
-                Some(sanitize_for_storage(message, &self.cwd)),
-            );
-            append_record(&mut file, &record, &mut size)?;
-        }
-        file.flush()?;
-        Ok(())
+        let records = messages
+            .iter()
+            .map(|message| {
+                Record::from_state(
+                    self.id,
+                    &workspace,
+                    current_cwd.as_ref(),
+                    false,
+                    Some(sanitize_for_storage(message, &self.cwd)),
+                )
+            })
+            .collect::<Vec<_>>();
+        append_records(&self.file, &records)
     }
 
     pub fn replace_history(&self, messages: &[Message]) -> Result<()> {
@@ -1160,19 +1252,27 @@ fn open_private_transcript(path: &Path) -> Result<fs::File> {
     {
         bail!("拒绝追加 symlink transcript: {}", path.display())
     }
+    if fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_file()) {
+        bail!("transcript 必须是普通文件")
+    }
     if let Some(parent) = path.parent() {
         ensure_private_directory(parent)?;
     }
     let mut options = fs::OpenOptions::new();
-    options.create(true).append(true);
+    options.create(true).read(true).write(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options
         .open(path)
         .with_context(|| format!("无法打开 transcript {}", path.display()))?;
+    if !file.metadata()?.is_file() {
+        bail!("transcript 必须是普通文件")
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1191,14 +1291,20 @@ fn session_preview(file: &Path) -> Result<Option<String>> {
     if fs::symlink_metadata(file)?.file_type().is_symlink() {
         bail!("refusing to preview a symlink transcript")
     }
+    if !fs::symlink_metadata(file)?.is_file() {
+        bail!("transcript 必须是普通文件")
+    }
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut input = options.open(file)?;
+    if !input.metadata()?.is_file() {
+        bail!("transcript 必须是普通文件")
+    }
     let size = input.metadata()?.len();
     let offset = size.saturating_sub(MAX_PREVIEW_SCAN_BYTES);
     input.seek(SeekFrom::Start(offset))?;
@@ -1274,19 +1380,34 @@ fn session_message_preview(message: &Message) -> Option<String> {
 }
 
 fn load_transcript(file: &Path) -> Result<LoadedTranscript> {
+    let metadata = fs::symlink_metadata(file)?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        bail!("transcript 必须是非 symlink 普通文件")
+    }
+    let _lock = TranscriptLock::acquire(file)?;
+    load_transcript_locked(file)
+}
+
+fn load_transcript_locked(file: &Path) -> Result<LoadedTranscript> {
     if fs::symlink_metadata(file)?.file_type().is_symlink() {
         bail!("拒绝从 symlink 恢复 transcript: {}", file.display())
+    }
+    if !fs::symlink_metadata(file)?.is_file() {
+        bail!("transcript 必须是普通文件")
     }
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let input = options
         .open(file)
         .with_context(|| format!("无法打开 transcript {}", file.display()))?;
+    if !input.metadata()?.is_file() {
+        bail!("transcript 必须是普通文件")
+    }
     let size = input.metadata()?.len();
     if size > MAX_TRANSCRIPT_BYTES {
         bail!("transcript 超过 {MAX_TRANSCRIPT_BYTES} 字节限制")
@@ -1298,7 +1419,7 @@ fn load_transcript(file: &Path) -> Result<LoadedTranscript> {
     if bytes.len() > MAX_TRANSCRIPT_BYTES as usize {
         bail!("transcript 超过 {MAX_TRANSCRIPT_BYTES} 字节限制")
     }
-    // append_record always commits a newline-terminated JSONL record. A final
+    // append_records always commits newline-terminated JSONL records. A final
     // non-terminated fragment can only be an interrupted append; retain the
     // last durable record boundary, but continue to reject corruption in any
     // newline-terminated (middle or final) record.
@@ -1423,7 +1544,7 @@ fn truncate_private_transcript(path: &Path, length: u64) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options
         .open(path)
@@ -1474,30 +1595,84 @@ fn validate_record_cwd(cwd: &Path) -> Result<()> {
     Ok(())
 }
 
-fn append_record(file: &mut fs::File, record: &Record, size: &mut u64) -> Result<()> {
-    let mut line = serde_json::to_vec(record)?;
-    line.push(b'\n');
-    let next = size
-        .checked_add(line.len() as u64)
-        .context("transcript 大小溢出")?;
-    if next > MAX_TRANSCRIPT_BYTES {
+fn append_records(path: &Path, records: &[Record]) -> Result<()> {
+    let mut addition = Vec::new();
+    for record in records {
+        append_record_bytes(&mut addition, record)?;
+    }
+    let parent = path.parent().context("transcript 路径缺少父目录")?;
+    ensure_private_directory(parent)?;
+    let _lock = TranscriptLock::acquire(path)?;
+    let mut file = open_private_transcript(path)?;
+    if file.metadata()?.len() > MAX_TRANSCRIPT_BYTES {
         bail!("transcript 超过 {MAX_TRANSCRIPT_BYTES} 字节限制")
     }
-    file.write_all(&line)?;
-    *size = next;
+    let mut existing = Vec::new();
+    Read::by_ref(&mut file)
+        .take(MAX_TRANSCRIPT_BYTES + 1)
+        .read_to_end(&mut existing)?;
+    if existing.len() as u64 > MAX_TRANSCRIPT_BYTES {
+        bail!("transcript 超过字节限制")
+    }
+    let committed = existing
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |at| at + 1);
+    let count = existing[..committed]
+        .iter()
+        .filter(|byte| **byte == b'\n')
+        .count();
+    if count.saturating_add(records.len()) > MAX_TRANSCRIPT_RECORDS {
+        bail!("transcript 累计超过 {MAX_TRANSCRIPT_RECORDS} 条记录限制")
+    }
+    if committed.saturating_add(addition.len()) as u64 > MAX_TRANSCRIPT_BYTES {
+        bail!("transcript 超过 {MAX_TRANSCRIPT_BYTES} 字节限制")
+    }
+    // Validate the entire batch before changing disk. Repair only the same
+    // nonterminated tail accepted by the locked reader.
+    file.set_len(committed as u64)?;
+    file.seek(SeekFrom::Start(committed as u64))?;
+    let result = file.write_all(&addition).and_then(|()| file.sync_all());
+    if let Err(error) = result {
+        file.set_len(committed as u64)
+            .context("transcript 追加失败且无法恢复原长度")?;
+        file.sync_all()
+            .context("transcript 追加失败且无法持久化回滚")?;
+        return Err(error).context("transcript batch 未提交");
+    }
     Ok(())
 }
 
 fn append_record_bytes(contents: &mut Vec<u8>, record: &Record) -> Result<()> {
-    serde_json::to_writer(&mut *contents, record)?;
-    contents.push(b'\n');
-    if contents.len() > MAX_TRANSCRIPT_BYTES as usize {
-        bail!("transcript 超过 {MAX_TRANSCRIPT_BYTES} 字节限制")
-    }
+    let mut writer = BoundedTranscript(contents);
+    serde_json::to_writer(&mut writer, record)?;
+    writer.write_all(b"\n")?;
     Ok(())
 }
 
+struct BoundedTranscript<'a>(&'a mut Vec<u8>);
+
+impl Write for BoundedTranscript<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.0.len().saturating_add(bytes.len()) as u64 > MAX_TRANSCRIPT_BYTES {
+            return Err(std::io::Error::other("transcript 超过字节限制"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn replace_private_transcript(path: &Path, contents: &[u8]) -> Result<()> {
+    let parent = path.parent().context("transcript 路径缺少父目录")?;
+    ensure_private_directory(parent)?;
+    let _lock = TranscriptLock::acquire(path)?;
+    replace_private_transcript_locked(path, contents)
+}
+
+fn replace_private_transcript_locked(path: &Path, contents: &[u8]) -> Result<()> {
     if fs::symlink_metadata(path)
         .map(|metadata| metadata.file_type().is_symlink())
         .unwrap_or(false)
@@ -1506,6 +1681,11 @@ fn replace_private_transcript(path: &Path, contents: &[u8]) -> Result<()> {
     }
     let parent = path.parent().context("transcript 路径缺少父目录")?;
     ensure_private_directory(parent)?;
+    if contents.len() as u64 > MAX_TRANSCRIPT_BYTES
+        || contents.iter().filter(|byte| **byte == b'\n').count() > MAX_TRANSCRIPT_RECORDS
+    {
+        bail!("transcript 替换超过记录或字节限制")
+    }
     let temp = parent.join(format!(".open-agent-harness-{}.tmp", Uuid::new_v4()));
     let result = (|| -> Result<()> {
         let mut options = fs::OpenOptions::new();
@@ -1517,7 +1697,7 @@ fn replace_private_transcript(path: &Path, contents: &[u8]) -> Result<()> {
         }
         let mut file = options.open(&temp)?;
         file.write_all(contents)?;
-        file.flush()?;
+        file.sync_all()?;
         fs::rename(&temp, path)?;
         #[cfg(unix)]
         {
@@ -2148,6 +2328,41 @@ mod tests {
     }
 
     #[test]
+    fn fork_validates_source_metadata_before_creating_a_destination() {
+        let workspace = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let store = test_store(
+            workspace.path(),
+            directory.path().join(format!("{id}.jsonl")),
+            id,
+        );
+        let messages = vec![Message::user_text("preserved source")];
+        store.append(&messages).unwrap();
+        fs::write(
+            session_metadata_path(&store.file).unwrap(),
+            b"invalid metadata",
+        )
+        .unwrap();
+        let entries = || {
+            directory
+                .path()
+                .read_dir()
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = entries();
+        assert!(store.fork_from(None, true).is_err());
+        assert_eq!(
+            entries(),
+            before,
+            "failed fork left a new conversation behind"
+        );
+        assert_eq!(store.load_history().unwrap(), messages);
+    }
+
+    #[test]
     fn session_metadata_title_boundaries_fail_closed() {
         let workspace = tempfile::tempdir().unwrap();
         let directory = tempfile::tempdir().unwrap();
@@ -2567,6 +2782,109 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn non_regular_transcript_is_rejected_without_waiting_for_a_writer() {
+        use std::os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _};
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("pipe.jsonl");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_path is a valid NUL-terminated path in a private tempdir.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let writer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            tx.send(load_messages(&path).map_err(|error| error.to_string()))
+                .unwrap();
+        });
+        let early = rx.recv_timeout(Duration::from_secs(1));
+        // Release a blocked old implementation before asserting, so this
+        // regression itself never leaks a thread or hangs the test process.
+        drop(writer);
+        worker.join().unwrap();
+        let error = early
+            .expect("transcript reader blocked on a FIFO")
+            .unwrap_err();
+        assert!(error.contains("普通文件"), "{error}");
+        assert!(load_messages(temp.path()).is_err());
+    }
+
+    #[test]
+    fn truncation_restores_the_selected_message_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let launch = temp.path().join("launch");
+        let next = temp.path().join("next");
+        fs::create_dir(&launch).unwrap();
+        fs::create_dir(&next).unwrap();
+        let id = Uuid::new_v4();
+        let store = test_store(&launch, temp.path().join(format!("{id}.jsonl")), id);
+        store.append(&[Message::user_text("in launch")]).unwrap();
+        store.record_workspace_transition(&next, &next).unwrap();
+        store.append(&[Message::user_text("in next")]).unwrap();
+        assert_eq!(
+            store.truncate_history(1).unwrap(),
+            vec![Message::user_text("in launch")]
+        );
+        assert_eq!(store.workspace_state(), SessionWorkspaceState::launch());
+        assert_eq!(
+            load_transcript(&store.file).unwrap().workspace,
+            SessionWorkspaceState::launch()
+        );
+    }
+
+    #[test]
+    fn transcript_reader_waits_for_an_active_append_instead_of_repairing_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let store = test_store(temp.path(), temp.path().join(format!("{id}.jsonl")), id);
+        store.append(&[Message::user_text("first")]).unwrap();
+        let lock = TranscriptLock::acquire(&store.file).unwrap();
+        let record = Record::from_state(
+            id,
+            &SessionWorkspaceState::launch(),
+            None,
+            false,
+            Some(Message::user_text("second")),
+        );
+        let mut encoded = serde_json::to_vec(&record).unwrap();
+        encoded.push(b'\n');
+        let split = encoded.len() / 2;
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&store.file)
+            .unwrap();
+        file.write_all(&encoded[..split]).unwrap();
+        let path = store.file.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            result_tx.send(load_messages(&path)).unwrap();
+        });
+        ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(result_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        file.write_all(&encoded[split..]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        drop(lock);
+        let messages = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        reader.join().unwrap();
+        assert_eq!(
+            messages,
+            vec![Message::user_text("first"), Message::user_text("second")]
+        );
+    }
+
+    #[test]
     fn transcript_repairs_only_a_nonterminated_torn_tail() {
         let temp = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
@@ -2592,6 +2910,64 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn append_enforces_the_cumulative_record_limit_without_changing_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let store = test_store(temp.path(), temp.path().join(format!("{id}.jsonl")), id);
+        let record = Record::from_state(
+            id,
+            &SessionWorkspaceState::launch(),
+            None,
+            false,
+            Some(Message::user_text("x")),
+        );
+        let mut bytes = serde_json::to_vec(&record).unwrap();
+        bytes.push(b'\n');
+        fs::write(&store.file, bytes.repeat(MAX_TRANSCRIPT_RECORDS)).unwrap();
+        let before = fs::metadata(&store.file).unwrap().len();
+        let result = store.append(&[Message::user_text("one too many")]);
+        assert!(
+            result.is_err(),
+            "writer accepted more records than the reader can restore"
+        );
+        assert_eq!(fs::metadata(&store.file).unwrap().len(), before);
+        assert_eq!(store.load_history().unwrap().len(), MAX_TRANSCRIPT_RECORDS);
+    }
+
+    #[test]
+    fn rejected_append_batch_never_persists_only_its_first_message() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let store = test_store(temp.path(), temp.path().join(format!("{id}.jsonl")), id);
+        let prefix = format!(
+            "{{\"session_id\":\"{id}\",\"cwd\":\".\",\"timestamp_ms\":0,\"message\":{{\"role\":\"user\",\"content\":\""
+        );
+        let suffix = b"\"}}\n";
+        let before = MAX_TRANSCRIPT_BYTES - 450;
+        let mut file = fs::File::create(&store.file).unwrap();
+        file.write_all(prefix.as_bytes()).unwrap();
+        let mut remaining = before as usize - prefix.len() - suffix.len();
+        let block = [b'x'; 64 * 1024];
+        while remaining > 0 {
+            let take = remaining.min(block.len());
+            file.write_all(&block[..take]).unwrap();
+            remaining -= take;
+        }
+        file.write_all(suffix).unwrap();
+        drop(file);
+        let result = store.append(&[
+            Message::user_text("a".repeat(200)),
+            Message::user_text("b".repeat(200)),
+        ]);
+        assert!(result.is_err());
+        assert_eq!(
+            fs::metadata(&store.file).unwrap().len(),
+            before,
+            "failed batch partially changed durable history"
+        );
     }
 
     #[test]

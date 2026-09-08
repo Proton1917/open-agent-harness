@@ -30,6 +30,11 @@ is accurate; “complete parity with the proprietary product” is not.
 - The multi-round model/tool loop preserves strict tool-call/result ordering,
   bounded concurrency, mutation barriers, and success/error/cancellation
   transaction boundaries.
+- A root user interruption retains the accepted prompt, completed edits and
+  tool results, and partial public text. Pending calls receive explicit
+  interruption results, and the history is persisted for the next request or
+  session resume. File rewind is an explicit action; failed validation and
+  isolated subagent cancellation continue to use scoped rollback.
 - Shell permission evaluation decomposes compound commands, nested shell
   execution, substitutions, and common wrappers. A broad allow must cover each
   atomic command, while deny rules fail closed for opaque runtime expansion.

@@ -6,7 +6,10 @@
 
 use std::{cmp::max, ops::Range};
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, BrokenLink, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag,
+    TagEnd,
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use url::Url;
@@ -531,33 +534,37 @@ fn wrap_rendered_terminal_line(line: &RenderedLine, columns: usize) -> Vec<Rende
     let continuation_width = display_width(&continuation);
     let mut output = Vec::new();
     let mut source_start = 0usize;
-    let mut source_end = 0usize;
-    let mut row_width = 0usize;
-    for (index, grapheme) in line.plain.grapheme_indices(true) {
+    while source_start < line.plain.len() {
         let available = if output.is_empty() {
             columns
         } else {
             columns.saturating_sub(continuation_width).max(1)
         };
-        let grapheme_width = display_width(grapheme).max(1);
-        if source_end > source_start && row_width.saturating_add(grapheme_width) > available {
-            output.push(rendered_line_fragment(
-                line,
-                source_start..source_end,
-                if output.is_empty() { "" } else { &continuation },
-            ));
-            source_start = index;
-            row_width = 0;
+        let mut source_end = source_start;
+        let mut row_width = 0usize;
+        let mut word_boundary = None;
+        for (offset, grapheme) in line.plain[source_start..].grapheme_indices(true) {
+            let grapheme_width = display_width(grapheme).max(1);
+            if source_end > source_start && row_width.saturating_add(grapheme_width) > available {
+                if !grapheme.chars().all(char::is_whitespace) {
+                    if let Some(boundary) = word_boundary {
+                        source_end = boundary;
+                    }
+                }
+                break;
+            }
+            source_end = source_start + offset + grapheme.len();
+            row_width = row_width.saturating_add(grapheme_width);
+            if grapheme.chars().all(char::is_whitespace) && row_width > continuation_width + 1 {
+                word_boundary = Some(source_end);
+            }
         }
-        source_end = index + grapheme.len();
-        row_width = row_width.saturating_add(grapheme_width);
-    }
-    if source_end > source_start {
         output.push(rendered_line_fragment(
             line,
             source_start..source_end,
             if output.is_empty() { "" } else { &continuation },
         ));
+        source_start = source_end;
     }
     output
 }
@@ -1424,6 +1431,9 @@ impl StreamingMarkdown {
     }
 
     pub fn append(&mut self, delta: &str) -> StreamingMarkdownFrame {
+        if self.truncated || delta.is_empty() {
+            return self.frame();
+        }
         let available = self.max_source_bytes.saturating_sub(self.raw_source.len());
         let mut end = available.min(delta.len());
         while end > 0 && !delta.is_char_boundary(end) {
@@ -1494,9 +1504,36 @@ impl StreamingMarkdown {
         self.sanitized_source = sanitized;
 
         let suffix = &self.sanitized_source[self.stable_prefix_end..];
-        let blocks = top_level_block_ranges(suffix);
+        let (blocks, reference) = top_level_block_ranges(suffix);
         if blocks.len() > 1 {
-            let advance = blocks.last().expect("len checked").start;
+            // A partial table row can temporarily parse as a paragraph, then
+            // rejoin the table on the next character. Only advance across an
+            // explicit blank line, not a provisional parser block boundary.
+            let mut advance = blocks
+                .iter()
+                .skip(1)
+                .rev()
+                .find(|block| {
+                    let prefix = &suffix[..block.start];
+                    prefix[prefix.trim_end().len()..]
+                        .bytes()
+                        .filter(|byte| *byte == b'\n')
+                        .count()
+                        >= 2
+                })
+                .map_or(0, |block| block.start);
+            // A later reference definition can change the text, links and row
+            // count of an earlier block. Keep reference-capable source in the
+            // preview until completion instead of committing stale row indices.
+            // This also retains definitions needed when parsing the suffix.
+            if let Some(reference) = reference {
+                let reference_block = blocks
+                    .iter()
+                    .rev()
+                    .find(|block| block.start <= reference)
+                    .map_or(0, |block| block.start);
+                advance = advance.min(reference_block);
+            }
             if advance > 0 {
                 let old_end = self.stable_prefix_end;
                 let new_end = old_end.saturating_add(advance);
@@ -1526,11 +1563,32 @@ fn truncate_utf8(value: &mut String, limit: usize) {
     value.truncate(end);
 }
 
-fn top_level_block_ranges(source: &str) -> Vec<Range<usize>> {
+fn top_level_block_ranges(source: &str) -> (Vec<Range<usize>>, Option<usize>) {
     let mut ranges = Vec::new();
     let mut depth = 0usize;
     let mut start = None;
-    for (event, range) in parser(source).into_offset_iter() {
+    let mut broken_reference = None;
+    let mut callback = |link: BrokenLink<'_>| {
+        broken_reference = Some(broken_reference.map_or(link.span.start, |earliest: usize| {
+            earliest.min(link.span.start)
+        }));
+        None
+    };
+    let parser =
+        Parser::new_with_broken_link_callback(source, Options::ENABLE_TABLES, Some(&mut callback));
+    let mut reference = parser
+        .reference_definitions()
+        .iter()
+        .map(|(_, definition)| definition.span.start)
+        .min();
+    for (event, range) in parser.into_offset_iter() {
+        if matches!(
+            &event,
+            Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. })
+                if !matches!(link_type, LinkType::Inline | LinkType::Autolink | LinkType::Email)
+        ) {
+            reference = Some(reference.map_or(range.start, |earliest| earliest.min(range.start)));
+        }
         match event {
             Event::Start(_) => {
                 if depth == 0 {
@@ -1551,7 +1609,7 @@ fn top_level_block_ranges(source: &str) -> Vec<Range<usize>> {
     if let Some(start) = start {
         ranges.push(start..source.len());
     }
-    ranges
+    (ranges, reference.into_iter().chain(broken_reference).min())
 }
 
 #[cfg(test)]
@@ -1809,6 +1867,28 @@ mod tests {
         let before = stream.frame();
         stream.set_columns(24);
         assert_eq!(stream.frame(), before);
+    }
+
+    #[test]
+    fn prose_wraps_at_word_boundaries_without_losing_style_ranges() {
+        let rendered = render_markdown("**alpha beta gamma delta**", options(12));
+        assert_eq!(
+            rendered
+                .lines
+                .iter()
+                .map(|line| line.plain.trim_end())
+                .collect::<Vec<_>>(),
+            ["alpha beta", "gamma delta"]
+        );
+        assert!(rendered.lines.iter().all(|line| !line.styles.is_empty()));
+        assert_eq!(
+            rendered
+                .lines
+                .iter()
+                .map(|line| line.plain.as_str())
+                .collect::<String>(),
+            "alpha beta gamma delta"
+        );
     }
 
     #[test]

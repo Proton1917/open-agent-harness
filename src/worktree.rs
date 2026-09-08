@@ -142,9 +142,21 @@ pub struct WorktreeIntegration {
     manager: Arc<WorktreeManager>,
 }
 
+#[derive(Clone)]
 pub struct RestoredWorkspace {
     pub cwd: PathBuf,
     pub root: PathBuf,
+}
+
+pub struct PreparedSessionRestore {
+    workspace: Option<RestoredWorkspace>,
+    session: Option<WorktreeSession>,
+}
+
+impl PreparedSessionRestore {
+    pub fn workspace(&self) -> Option<&RestoredWorkspace> {
+        self.workspace.as_ref()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,7 +169,16 @@ pub struct RepositoryWorktree {
 /// launch directory's relative subdirectory when it exists in another
 /// worktree. This is a read-only discovery surface used by `/resume`.
 pub async fn same_repository_worktrees(context: &ToolContext) -> Result<Vec<RepositoryWorktree>> {
-    let cwd = std::fs::canonicalize(context.cwd())?;
+    same_repository_worktrees_at(context, &context.cwd()).await
+}
+
+/// Session discovery is anchored to the transcript's launch directory, even
+/// after a foreground shell changes the live working directory.
+pub async fn same_repository_worktrees_at(
+    context: &ToolContext,
+    cwd: &Path,
+) -> Result<Vec<RepositoryWorktree>> {
+    let cwd = std::fs::canonicalize(cwd)?;
     let scrubber = context.secret_env_scrubber();
     let repo_root = repository_root(&cwd, &scrubber).await?;
     let relative = cwd
@@ -181,7 +202,29 @@ impl WorktreeIntegration {
         &self,
         state: &SessionWorkspaceState,
     ) -> Result<Option<RestoredWorkspace>> {
-        self.manager.restore_session(state).await
+        let prepared = self.prepare_session_restore(state).await?;
+        let workspace = prepared.workspace.clone();
+        self.commit_session_restore(prepared).await;
+        Ok(workspace)
+    }
+
+    pub async fn prepare_session_restore(
+        &self,
+        state: &SessionWorkspaceState,
+    ) -> Result<PreparedSessionRestore> {
+        self.manager.prepare_session_restore(state).await
+    }
+
+    pub async fn commit_session_restore(&self, prepared: PreparedSessionRestore) {
+        let mut active = self.manager.state.lock().await;
+        if let (Some(current), Some(next)) = (&*active, &prepared.session) {
+            if current.worktree_root == next.worktree_root && current.repo_root == next.repo_root {
+                return;
+            }
+        }
+        // Switching conversations keeps the previous checkout on disk. An
+        // owned live checkout keeps its ownership when resuming the same root.
+        *active = prepared.session;
     }
 }
 
@@ -626,12 +669,15 @@ impl Tool for ExitWorktreeTool {
 }
 
 impl WorktreeManager {
-    async fn restore_session(
+    async fn prepare_session_restore(
         &self,
         state: &SessionWorkspaceState,
-    ) -> Result<Option<RestoredWorkspace>> {
+    ) -> Result<PreparedSessionRestore> {
         let Some(expected_key) = state.workspace_key.as_deref() else {
-            return Ok(None);
+            return Ok(PreparedSessionRestore {
+                workspace: None,
+                session: None,
+            });
         };
         validate_restored_relative_cwd(&state.cwd)?;
         let repo_root = repository_root(&self.original_cwd, &self.secret_env_scrubber).await?;
@@ -657,11 +703,7 @@ impl WorktreeManager {
         if !cwd.is_dir() || !cwd.starts_with(&worktree_root) {
             bail!("session worktree cwd 越过已注册 worktree")
         }
-        let mut active = self.state.lock().await;
-        if active.is_some() {
-            bail!("worktree session 已经恢复")
-        }
-        *active = Some(WorktreeSession {
+        let session = WorktreeSession {
             repo_root,
             worktree_root: worktree_root.clone(),
             original_cwd: self.original_cwd.clone(),
@@ -669,11 +711,14 @@ impl WorktreeManager {
             // Ownership is never trusted across process boundaries. A restored
             // worktree may be kept/exited, but not deleted by this session.
             owned: false,
-        });
-        Ok(Some(RestoredWorkspace {
-            cwd,
-            root: worktree_root,
-        }))
+        };
+        Ok(PreparedSessionRestore {
+            workspace: Some(RestoredWorkspace {
+                cwd,
+                root: worktree_root,
+            }),
+            session: Some(session),
+        })
     }
 
     async fn create(&self, context: &ToolContext, requested_name: &str) -> Result<ToolOutput> {
@@ -1544,6 +1589,36 @@ mod tests {
             .unwrap();
         assert_eq!(restored.root, worktree);
         assert_eq!(restored.cwd, worktree);
+
+        let saved_state = SessionWorkspaceState {
+            workspace_key: Some(workspace_key(&worktree)),
+            cwd: PathBuf::from("."),
+        };
+        let repeated = integration
+            .restore_session(&saved_state)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(repeated.root, worktree);
+        let launch = integration
+            .prepare_session_restore(&SessionWorkspaceState {
+                workspace_key: None,
+                cwd: PathBuf::from("."),
+            })
+            .await
+            .unwrap();
+        assert!(launch.workspace().is_none());
+        assert!(
+            integration.manager.state.lock().await.is_some(),
+            "preflight changed the active worktree"
+        );
+        integration.commit_session_restore(launch).await;
+        assert!(integration.manager.state.lock().await.is_none());
+        assert!(
+            worktree.exists(),
+            "switching conversation removed its old checkout"
+        );
+        integration.restore_session(&saved_state).await.unwrap();
 
         let context = ToolContext::new(
             repo.clone(),

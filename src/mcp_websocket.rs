@@ -16,7 +16,7 @@ use tokio::{
     net::TcpStream,
     sync::{Mutex, broadcast, mpsc, oneshot},
     task::JoinHandle,
-    time::{sleep, timeout},
+    time::{sleep, timeout, timeout_at},
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
@@ -93,6 +93,20 @@ struct PendingRequest {
 type Pending = HashMap<String, PendingRequest>;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+struct RequestCancellation<'a> {
+    commands: &'a mpsc::Sender<Command>,
+    id: u64,
+    armed: bool,
+}
+
+impl Drop for RequestCancellation<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.commands.try_send(Command::Cancel { id: self.id });
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct ReconnectHandshake {
     initialize_request: Option<Value>,
@@ -167,28 +181,45 @@ impl WebSocketMcpRpc {
         params: Option<Value>,
         request_timeout: Duration,
     ) -> Result<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if id == u64::MAX {
-            bail!("{} WebSocket request id 已耗尽", self.label)
-        }
+        let deadline = tokio::time::Instant::now()
+            .checked_add(request_timeout)
+            .context("WebSocket timeout 超出计时范围")?;
+        let id = self
+            .next_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| anyhow::anyhow!("{} WebSocket request id 已耗尽", self.label))?;
         let mut message = json!({"jsonrpc":"2.0", "id":id, "method":method});
         if let Some(params) = params {
             message["params"] = params;
         }
         validate_outbound_message(&message)?;
         let (sender, receiver) = oneshot::channel();
-        self.send_command(Command::Request {
+        let mut cancellation = RequestCancellation {
+            commands: &self.commands,
             id,
-            message,
-            response: sender,
+            armed: false,
+        };
+        match timeout_at(deadline, async {
+            self.send_command(Command::Request {
+                id,
+                message,
+                response: sender,
+            })
+            .await?;
+            cancellation.armed = true;
+            match receiver.await {
+                Ok(Ok(value)) => Ok(value),
+                Ok(Err(error)) => bail!("{error}"),
+                Err(_) => bail!("{} WebSocket transport 在响应前关闭", self.label),
+            }
         })
-        .await?;
-        match timeout(request_timeout, receiver).await {
-            Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err(error))) => bail!("{error}"),
-            Ok(Err(_)) => bail!("{} WebSocket transport 在响应前关闭", self.label),
+        .await
+        {
+            Ok(result) => {
+                cancellation.armed = false;
+                result
+            }
             Err(_) => {
-                let _ = self.commands.send(Command::Cancel { id }).await;
                 bail!(
                     "{} WebSocket request {method} 超过 {}ms timeout",
                     self.label,
@@ -222,15 +253,21 @@ impl McpRpc for WebSocketMcpRpc {
         }
         validate_outbound_message(&message)?;
         let (sender, receiver) = oneshot::channel();
-        self.send_command(Command::Notify {
-            message,
-            written: sender,
+        match timeout(self.request_timeout, async {
+            self.send_command(Command::Notify {
+                message,
+                written: sender,
+            })
+            .await?;
+            match receiver.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => bail!("{error}"),
+                Err(_) => bail!("{} WebSocket transport 在写入前关闭", self.label),
+            }
         })
-        .await?;
-        match timeout(self.request_timeout, receiver).await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(error))) => bail!("{error}"),
-            Ok(Err(_)) => bail!("{} WebSocket transport 在写入前关闭", self.label),
+        .await
+        {
+            Ok(result) => result,
             Err(_) => bail!("{} WebSocket notification 写入 timeout", self.label),
         }
     }
@@ -255,11 +292,14 @@ impl McpRpc for WebSocketMcpRpc {
             return;
         }
         let (sender, receiver) = oneshot::channel();
-        let _ = self
-            .commands
-            .send(Command::Shutdown { finished: sender })
-            .await;
-        let _ = timeout(WS_SHUTDOWN_TIMEOUT, receiver).await;
+        let _ = timeout(WS_SHUTDOWN_TIMEOUT, async {
+            let _ = self
+                .commands
+                .send(Command::Shutdown { finished: sender })
+                .await;
+            let _ = receiver.await;
+        })
+        .await;
         if let Some(mut task) = self.task.lock().await.take() {
             let _ = timeout(WS_SHUTDOWN_TIMEOUT, &mut task).await;
             task.abort();
@@ -274,6 +314,19 @@ impl Drop for WebSocketMcpRpc {
             task.abort();
         }
     }
+}
+
+async fn send_frame(
+    socket: &mut Socket,
+    maximum: Duration,
+    message: Message,
+) -> std::result::Result<(), tokio_tungstenite::tungstenite::Error> {
+    timeout(maximum, socket.send(message)).await.map_err(|_| {
+        tokio_tungstenite::tungstenite::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "WebSocket write timeout",
+        ))
+    })?
 }
 
 async fn run_actor(
@@ -305,6 +358,9 @@ async fn run_actor(
             }
             ConnectionEnd::Retryable(reason) => {
                 set_diagnostic(&diagnostics, &reason);
+                // Discard a failed/partially written transport before any
+                // reconnect wait; never flush business bytes after timeout.
+                drop(connected);
                 let mut replacement = None;
                 for attempt in 0..MAX_WS_RECONNECT_ATTEMPTS {
                     if closed.load(Ordering::Acquire) {
@@ -349,11 +405,13 @@ async fn run_connection(
         tokio::select! {
             command = commands.recv() => {
                 let Some(command) = command else {
-                    let _ = connected.socket.close(None).await;
+                    let _ = timeout(WS_SHUTDOWN_TIMEOUT, connected.socket.close(None)).await;
                     return ConnectionEnd::Shutdown;
                 };
                 match command {
                     Command::Request { id, message, response } => {
+                        if response.is_closed() { continue; }
+                        pending.retain(|_, request| !request.response.is_closed());
                         if pending.len() >= MAX_WS_PENDING_REQUESTS {
                             let _ = response.send(Err(format!(
                                 "{} WebSocket pending request 超过 {MAX_WS_PENDING_REQUESTS} 项限制",
@@ -369,7 +427,7 @@ async fn run_connection(
                                 continue;
                             }
                         };
-                        if let Err(error) = connected.socket.send(Message::text(text)).await {
+                        if let Err(error) = send_frame(&mut connected.socket, config.request_timeout, Message::text(text)).await {
                             let _ = response.send(Err("WebSocket request write 失败".to_owned()));
                             return ConnectionEnd::Retryable(safe_ws_error(&error));
                         }
@@ -379,6 +437,7 @@ async fn run_connection(
                         pending.insert(key, PendingRequest { response, initialize_request });
                     }
                     Command::Notify { message, written } => {
+                        if written.is_closed() { continue; }
                         let text = match serialize_message(&message) {
                             Ok(text) => text,
                             Err(error) => {
@@ -386,7 +445,7 @@ async fn run_connection(
                                 continue;
                             }
                         };
-                        match connected.socket.send(Message::text(text)).await {
+                        match send_frame(&mut connected.socket, config.request_timeout, Message::text(text)).await {
                             Ok(()) => {
                                 if message.get("method").and_then(Value::as_str)
                                     == Some("notifications/initialized")
@@ -409,11 +468,13 @@ async fn run_connection(
                             "params":{"requestId":id, "reason":"client timeout"}
                         });
                         if let Ok(text) = serialize_message(&cancellation) {
-                            let _ = connected.socket.send(Message::text(text)).await;
+                            if let Err(error) = send_frame(&mut connected.socket, config.request_timeout, Message::text(text)).await {
+                                return ConnectionEnd::Retryable(safe_ws_error(&error));
+                            }
                         }
                     }
                     Command::Shutdown { finished } => {
-                        let _ = connected.socket.send(Message::Close(Some(CloseFrame {
+                        let _ = send_frame(&mut connected.socket, config.request_timeout, Message::Close(Some(CloseFrame {
                             code: CloseCode::Normal,
                             reason: "client shutdown".into(),
                         }))).await;
@@ -454,7 +515,7 @@ async fn run_connection(
                                 };
                                 match serialize_message(&response) {
                                     Ok(text) => {
-                                        if let Err(error) = connected.socket.send(Message::text(text)).await {
+                                        if let Err(error) = send_frame(&mut connected.socket, config.request_timeout, Message::text(text)).await {
                                             return ConnectionEnd::Retryable(safe_ws_error(&error));
                                         }
                                     }
@@ -490,7 +551,7 @@ async fn run_connection(
                         let _ = pending_request.response.send(response);
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        if let Err(error) = connected.socket.send(Message::Pong(payload)).await {
+                        if let Err(error) = send_frame(&mut connected.socket, config.request_timeout, Message::Pong(payload)).await {
                             return ConnectionEnd::Retryable(safe_ws_error(&error));
                         }
                     }
@@ -550,12 +611,16 @@ async fn reinitialize_socket(
         .as_ref()
         .context("MCP reconnect 缺少 initialized notification")?;
 
-    connected
-        .socket
-        .send(Message::text(serialize_message(initialize)?))
-        .await
-        .context("MCP WebSocket reconnect initialize 写入失败")?;
-    let deadline = tokio::time::Instant::now() + config.request_timeout;
+    send_frame(
+        &mut connected.socket,
+        config.request_timeout,
+        Message::text(serialize_message(initialize)?),
+    )
+    .await
+    .context("MCP WebSocket reconnect initialize 写入失败")?;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(config.request_timeout)
+        .context("WebSocket timeout 超出计时范围")?;
     let result = loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -577,7 +642,14 @@ async fn reinitialize_socket(
                 }
                 break parse_response(&message, &config.label).map_err(anyhow::Error::msg)?;
             }
-            Message::Ping(payload) => connected.socket.send(Message::Pong(payload)).await?,
+            Message::Ping(payload) => {
+                send_frame(
+                    &mut connected.socket,
+                    config.request_timeout,
+                    Message::Pong(payload),
+                )
+                .await?
+            }
             Message::Pong(_) => {}
             Message::Close(_) => bail!("MCP WebSocket reconnect initialize 被 server 关闭"),
             Message::Binary(_) | Message::Frame(_) => {
@@ -599,11 +671,13 @@ async fn reinitialize_socket(
     if actual_capabilities != expected_capabilities {
         bail!("MCP WebSocket reconnect capabilities 与原协商结果不一致")
     }
-    connected
-        .socket
-        .send(Message::text(serialize_message(initialized)?))
-        .await
-        .context("MCP WebSocket reconnect initialized 写入失败")?;
+    send_frame(
+        &mut connected.socket,
+        config.request_timeout,
+        Message::text(serialize_message(initialized)?),
+    )
+    .await
+    .context("MCP WebSocket reconnect initialized 写入失败")?;
     Ok(())
 }
 
@@ -797,13 +871,16 @@ fn fail_command(command: Command, reason: &str) {
 }
 
 async fn close_protocol(socket: &mut Socket, code: CloseCode, reason: &str) -> Result<()> {
-    socket
-        .send(Message::Close(Some(CloseFrame {
+    send_frame(
+        socket,
+        WS_SHUTDOWN_TIMEOUT,
+        Message::Close(Some(CloseFrame {
             code,
             reason: reason.into(),
-        })))
-        .await
-        .context("WebSocket close frame 发送失败")
+        })),
+    )
+    .await
+    .context("WebSocket close frame 发送失败")
 }
 
 fn connection_reason(outcome: &ConnectionEnd) -> &str {
@@ -898,6 +975,100 @@ mod tests {
         accept_hdr_async,
         tungstenite::handshake::server::{Request, Response},
     };
+
+    #[tokio::test]
+    async fn websocket_request_deadline_includes_a_full_command_queue() {
+        let (commands, receiver) = mpsc::channel(1);
+        let (written, _) = oneshot::channel();
+        commands
+            .send(Command::Notify {
+                message: json!({}),
+                written,
+            })
+            .await
+            .unwrap();
+        let (events, _) = broadcast::channel(1);
+        let rpc = WebSocketMcpRpc {
+            label: "fixture".into(),
+            request_timeout: Duration::from_millis(30),
+            commands,
+            events,
+            next_id: AtomicU64::new(1),
+            closed: Arc::new(AtomicBool::new(false)),
+            diagnostics: Arc::new(StdRwLock::new(String::new())),
+            task: Mutex::new(None),
+        };
+        let result = timeout(Duration::from_millis(300), rpc.request("blocked", None)).await;
+        drop(receiver);
+        rpc.shutdown().await;
+        assert!(
+            result.is_ok(),
+            "WebSocket deadline ignored command-queue backpressure"
+        );
+        assert!(result.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn websocket_cancelled_calls_do_not_exhaust_the_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_hdr_async(stream, |_: &Request, mut response: Response| {
+                response
+                    .headers_mut()
+                    .insert("sec-websocket-protocol", HeaderValue::from_static("mcp"));
+                Ok(response)
+            })
+            .await
+            .unwrap();
+            while let Some(Ok(message)) = socket.next().await {
+                let Message::Text(text) = message else { break };
+                let request: Value = serde_json::from_str(&text).unwrap();
+                if request["method"] == "wait" {
+                    socket
+                        .send(Message::text(
+                            json!({"jsonrpc":"2.0", "method":"seen"}).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                } else if request["method"] == "ping" {
+                    socket
+                        .send(Message::text(
+                            json!({"jsonrpc":"2.0", "id":request["id"], "result":{"ok":true}})
+                                .to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let rpc = WebSocketMcpRpc::connect(WebSocketMcpConfig {
+            label: "fixture".into(),
+            url: Url::parse(&format!("ws://{address}/mcp")).unwrap(),
+            headers: HeaderMap::new(),
+            configured_secrets: vec![],
+            credential: None,
+            allow_private_network: true,
+            request_timeout: Duration::from_secs(2),
+            server_request_handler: Arc::new(|_, _| None),
+        })
+        .await
+        .unwrap();
+        let mut seen = rpc.subscribe();
+        for _ in 0..MAX_WS_PENDING_REQUESTS {
+            let mut request = Box::pin(rpc.request("wait", None));
+            timeout(Duration::from_secs(2), async {
+                tokio::select! { _ = &mut request => panic!("request finished before cancellation"), event = seen.recv() => { event.unwrap(); } }
+            }).await.unwrap();
+            drop(request);
+        }
+        let result = rpc.request("ping", None).await;
+        rpc.shutdown().await;
+        server.await.unwrap();
+        assert_eq!(result.unwrap(), json!({"ok":true}));
+    }
 
     #[test]
     fn websocket_json_rpc_frames_are_strict_and_bounded() {

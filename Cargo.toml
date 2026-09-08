@@ -59,6 +59,7 @@ zip = { version = "2.4", default-features = false, features = ["deflate"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
+vt100 = "0.15.2"
 rcgen = "0.13"
 tempfile = "3.20"
 

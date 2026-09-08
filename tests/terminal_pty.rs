@@ -17,6 +17,244 @@ use std::{
 
 use std::os::unix::fs::PermissionsExt as _;
 
+#[path = "support/vt_screen.rs"]
+mod vt_screen;
+
+#[test]
+fn resumed_session_stays_listed_and_repeated_selection_keeps_its_history() {
+    use open_agent_harness::{
+        session::{SessionStateRoot, SessionStore},
+        types::Message,
+    };
+    let _serial = serial_terminal_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(storage.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = SessionStateRoot::open(storage.path()).unwrap();
+    let (mut child, mut terminal) = spawn_terminal_in(
+        &[],
+        &["--session-state-root", storage.path().to_str().unwrap()],
+        false,
+        Some(workspace.path()),
+    );
+    read_command_ready(&mut terminal, "? for shortcuts");
+    terminal.write_all(b"/resume\r").unwrap();
+    read_command_ready(&mut terminal, "No persisted sessions are available");
+    let saved = SessionStore::create_in(workspace.path(), &root, true).unwrap();
+    let history = vec![
+        Message::user_text("Resume fixture prompt"),
+        Message::assistant(vec![
+            serde_json::json!({"type":"text","text":"Resume fixture answer"}),
+        ]),
+    ];
+    saved.append(&history).unwrap();
+    saved.rename("Resume repeat fixture").unwrap();
+    terminal.write_all(b"/resume\r").unwrap();
+    read_until(
+        &mut terminal,
+        "Resume repeat fixture",
+        Duration::from_secs(5),
+    );
+    wait_for_raw_mode(&terminal, Duration::from_secs(2));
+    terminal.write_all(b"\r").unwrap();
+    read_command_ready(&mut terminal, &format!("Resumed session {}", saved.id));
+    terminal.write_all(b"/resume\r").unwrap();
+    let picker = read_until(
+        &mut terminal,
+        "(current) Resume repeat fixture",
+        Duration::from_secs(5),
+    );
+    assert!(!picker.contains("No persisted sessions"), "{picker}");
+    wait_for_raw_mode(&terminal, Duration::from_secs(2));
+    terminal.write_all(b"\r").unwrap();
+    read_command_ready(
+        &mut terminal,
+        &format!("Session {} is already active", saved.id),
+    );
+    terminal.write_all(b"/stats\r").unwrap();
+    let stats = read_command_ready(&mut terminal, "messages: 1 user · 1 assistant/tool");
+    assert!(stats.contains(&saved.id.to_string()), "{stats}");
+    assert_eq!(saved.load_history().unwrap(), history);
+    terminal
+        .write_all(b"/branch Branch roundtrip fixture\r")
+        .unwrap();
+    read_command_ready(&mut terminal, "Branched into session");
+    let branch = SessionStore::list_in(workspace.path(), &root, 20)
+        .unwrap()
+        .into_iter()
+        .find(|session| session.title.as_deref() == Some("Branch roundtrip fixture"))
+        .unwrap();
+    assert_eq!(branch.parent_session_id, Some(saved.id));
+    terminal.write_all(b"/clear\r").unwrap();
+    read_command_ready(&mut terminal, "Conversation cleared");
+    terminal.write_all(b"/stats\r").unwrap();
+    read_command_ready(&mut terminal, "messages: 0 user · 0 assistant/tool");
+    terminal
+        .write_all(format!("/resume {}\r", saved.id).as_bytes())
+        .unwrap();
+    read_command_ready(&mut terminal, &format!("Resumed session {}", saved.id));
+    terminal
+        .write_all(b"/rewind conversation:0 --confirm\r")
+        .unwrap();
+    read_command_ready(&mut terminal, "Conversation restored in fork");
+    terminal.write_all(b"/stats\r").unwrap();
+    read_command_ready(&mut terminal, "messages: 0 user · 0 assistant/tool");
+    terminal
+        .write_all(format!("/resume {}\r", branch.id).as_bytes())
+        .unwrap();
+    read_command_ready(&mut terminal, &format!("Resumed session {}", branch.id));
+    terminal.write_all(b"/stats\r").unwrap();
+    read_command_ready(&mut terminal, "messages: 1 user · 1 assistant/tool");
+    assert_eq!(saved.load_history().unwrap(), history);
+    assert_eq!(
+        SessionStore::resume_in(workspace.path(), branch.id, &root, true)
+            .unwrap()
+            .1,
+        history
+    );
+    exit_with_slash(&mut child, &mut terminal);
+}
+
+#[test]
+fn invalid_session_commands_keep_the_current_conversation_usable() {
+    use open_agent_harness::{
+        session::{SessionStateRoot, SessionStore},
+        types::Message,
+    };
+    let _serial = serial_terminal_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(storage.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = SessionStateRoot::open(storage.path()).unwrap();
+    let saved = SessionStore::create_in(workspace.path(), &root, true).unwrap();
+    let history = vec![Message::user_text("Keep this history")];
+    saved.append(&history).unwrap();
+    let (mut child, mut terminal) = spawn_terminal_in(
+        &[],
+        &[
+            "--session-state-root",
+            storage.path().to_str().unwrap(),
+            "--resume",
+            &saved.id.to_string(),
+        ],
+        false,
+        Some(workspace.path()),
+    );
+    read_command_ready(&mut terminal, "? for shortcuts");
+    terminal
+        .write_all(b"/resume missing-conversation\r")
+        .unwrap();
+    read_command_ready(&mut terminal, "Resume failed");
+    let broken = saved.start_new_after_clear().unwrap();
+    let path = std::fs::read_dir(storage.path().join("projects"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join(format!("{}.jsonl", broken.id)))
+        .find(|path| path.is_file())
+        .unwrap();
+    std::fs::write(&path, b"invalid terminated json\n").unwrap();
+    terminal
+        .write_all(format!("/resume {}\r", broken.id).as_bytes())
+        .unwrap();
+    read_command_ready(&mut terminal, "Resume failed");
+    terminal
+        .write_all(format!("\x1b[200~/branch {}\x1b[201~\r", "x".repeat(600)).as_bytes())
+        .unwrap();
+    read_command_ready(&mut terminal, "Branch failed");
+    terminal.write_all(b"/stats\r").unwrap();
+    let stats = read_command_ready(&mut terminal, "messages: 1 user · 0 assistant/tool");
+    assert!(stats.contains(&saved.id.to_string()), "{stats}");
+    assert_eq!(saved.load_history().unwrap(), history);
+    assert_eq!(std::fs::read(path).unwrap(), b"invalid terminated json\n");
+    exit_with_slash(&mut child, &mut terminal);
+}
+
+#[test]
+fn resume_discovery_uses_the_session_directory_and_restores_each_saved_cwd() {
+    use open_agent_harness::{
+        session::{SessionStateRoot, SessionStore},
+        types::Message,
+    };
+    let _serial = serial_terminal_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(workspace.path()).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&cwd)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let nested = cwd.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(storage.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = SessionStateRoot::open(storage.path()).unwrap();
+    let nested_session = SessionStore::create_in(&cwd, &root, true).unwrap();
+    nested_session
+        .append(&[Message::user_text("Nested session prompt")])
+        .unwrap();
+    nested_session
+        .record_current_cwd_transition(&nested, &cwd)
+        .unwrap();
+    nested_session.rename("Nested cwd fixture").unwrap();
+    let launch_session = SessionStore::create_in(&cwd, &root, true).unwrap();
+    launch_session
+        .append(&[Message::user_text("Launch session prompt")])
+        .unwrap();
+    let missing = cwd.join("removed-cwd");
+    std::fs::create_dir(&missing).unwrap();
+    let missing_session = SessionStore::create_in(&cwd, &root, true).unwrap();
+    missing_session
+        .append(&[Message::user_text("Missing cwd prompt")])
+        .unwrap();
+    missing_session
+        .record_current_cwd_transition(&missing, &cwd)
+        .unwrap();
+    std::fs::remove_dir(missing).unwrap();
+    let (mut child, mut terminal) = spawn_terminal_in(
+        &[],
+        &[
+            "--session-state-root",
+            storage.path().to_str().unwrap(),
+            "--resume",
+            &nested_session.id.to_string(),
+        ],
+        false,
+        Some(&cwd),
+    );
+    read_command_ready(&mut terminal, "? for shortcuts");
+    terminal.write_all(b"/resume\r").unwrap();
+    read_until(
+        &mut terminal,
+        "(current) Nested cwd fixture",
+        Duration::from_secs(5),
+    );
+    terminal.write_all(b"\x1b").unwrap();
+    read_command_ready(&mut terminal, "? for shortcuts");
+    for (session, expected_cwd) in [(&launch_session, &cwd), (&nested_session, &nested)] {
+        terminal
+            .write_all(format!("/resume {}\r", session.id).as_bytes())
+            .unwrap();
+        read_command_ready(&mut terminal, &format!("Resumed session {}", session.id));
+        terminal.write_all(b"/status\r").unwrap();
+        read_command_ready(
+            &mut terminal,
+            &format!("  cwd: {}\r\n", expected_cwd.display()),
+        );
+    }
+    terminal
+        .write_all(format!("/resume {}\r", missing_session.id).as_bytes())
+        .unwrap();
+    read_command_ready(&mut terminal, "Resume failed");
+    terminal.write_all(b"/status\r").unwrap();
+    let status = read_command_ready(&mut terminal, &format!("  cwd: {}\r\n", nested.display()));
+    assert!(status.contains(&nested_session.id.to_string()), "{status}");
+    assert_eq!(nested_session.load_history().unwrap().len(), 1);
+    assert_eq!(launch_session.load_history().unwrap().len(), 1);
+    exit_with_slash(&mut child, &mut terminal);
+}
+
 #[test]
 fn streamed_response_reflows_in_place_and_reconciles_exact_output_usage() {
     let _serial = serial_terminal_test();
@@ -58,21 +296,24 @@ fn streamed_response_reflows_in_place_and_reconciles_exact_output_usage() {
         for (index, event) in events.iter().enumerate() {
             stream.write_all(event.as_bytes()).unwrap();
             stream.flush().unwrap();
-            if index == 2 {
+            if index == 2 || index == 3 {
                 wait_for_release
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap();
-            } else if index == 3 {
-                thread::sleep(Duration::from_millis(700));
             }
         }
     });
     let base_url = format!("HARNESS_BASE_URL=http://{address}");
-    let (mut child, mut terminal) = spawn_terminal(&[&base_url]);
-    let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
+    let (mut child, mut terminal) = spawn_terminal(&[&base_url, "NO_COLOR="]);
+    let mut output = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
+    wait_for_raw_mode(&terminal, Duration::from_secs(2));
 
     terminal.write_all(b"count live tokens\r").unwrap();
-    let mut output = read_until(&mut terminal, "esc to interrupt", Duration::from_secs(3));
+    output.push_str(&read_until(
+        &mut terminal,
+        "esc to interrupt",
+        Duration::from_secs(3),
+    ));
     assert!(output.contains("esc to interrupt"), "{output}");
     if !output.contains("LIVE1234") {
         output.push_str(&read_until(
@@ -85,14 +326,53 @@ fn streamed_response_reflows_in_place_and_reconciles_exact_output_usage() {
     assert!(!output.contains("_TOKEN_COUNT_OK!"), "{output}");
     let quiet = read_available(&mut terminal, Duration::from_millis(700));
     assert!(!quiet.contains("LIVE1234"), "{quiet}");
-    assert!(!quiet.contains("Working"), "{quiet}");
+    assert!(
+        quiet.matches("Working").count() >= 2,
+        "live progress did not update: {quiet}"
+    );
+    assert!(
+        quiet.contains("↓ 2 tokens"),
+        "token count was hidden during a short ordinary turn: {quiet}"
+    );
     output.push_str(&quiet);
+    let mut active_screen = vt100::Parser::new(30, 100, 0);
+    active_screen.process(output.as_bytes());
+    let row = active_screen
+        .screen()
+        .rows(0, 100)
+        .position(|row| row.contains("Working") && row.contains("↓ 2 tokens"))
+        .expect("live status must occupy a visible row") as u16;
+    for column in 0..100 {
+        let cell = active_screen.screen().cell(row, column).unwrap();
+        if matches!(cell.contents().as_str(), "W" | "↓") {
+            assert_eq!(
+                cell.fgcolor(),
+                vt100::Color::Idx(12),
+                "live status is not blue"
+            );
+        }
+    }
+    let mut live_capture = vt_screen::Screen::new(100, 30);
+    live_capture.feed(&output);
+    live_capture.capture("live-token-blue");
     release_stream.send(()).unwrap();
     output.push_str(&read_until(
         &mut terminal,
         "_TOKEN_COUNT_OK!",
         Duration::from_secs(5),
     ));
+    if !output.contains("↓ 6 tokens") {
+        output.push_str(&read_until(
+            &mut terminal,
+            "↓ 6 tokens",
+            Duration::from_secs(3),
+        ));
+    }
+    assert!(
+        !output.contains("↓ 7 tokens"),
+        "usage arrived before the stream finished"
+    );
+    release_stream.send(()).unwrap();
     if !output.contains("↓ 7 tokens") {
         output.push_str(&read_until(
             &mut terminal,
@@ -103,11 +383,34 @@ fn streamed_response_reflows_in_place_and_reconciles_exact_output_usage() {
     assert!(output.matches("LIVE1234").count() <= 3, "{output}");
     assert!(output.matches("_TOKEN_COUNT_OK!").count() <= 2, "{output}");
     assert!(output.contains("LIVE1234_TOKEN_COUNT_OK!"), "{output}");
-    assert_eq!(output.matches("Working").count(), 1, "{output}");
+    let mut screen = vt_screen::Screen::new(100, 30);
+    screen.feed(&output);
+    let rendered = screen.text();
+    screen.capture("completed-stream");
+    assert_eq!(
+        rendered.matches("LIVE1234_TOKEN_COUNT_OK!").count(),
+        1,
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("Working"),
+        "transient progress leaked into scrollback: {rendered}"
+    );
     assert!(output.contains("↓ 7 tokens"), "{output}");
     assert!(output.contains("? for shortcuts"), "{output}");
     assert!(child.try_wait().unwrap().is_none());
 
+    wait_for_raw_mode(&terminal, Duration::from_secs(2));
+    terminal.write_all(b"/clear\r").unwrap();
+    let cleared = read_command_ready(&mut terminal, "Conversation cleared");
+    let mut cleared_screen = vt100::Parser::new(30, 100, 0);
+    cleared_screen.process(output.as_bytes());
+    cleared_screen.process(cleared.as_bytes());
+    let visible = cleared_screen.screen().contents();
+    assert!(
+        !visible.contains("↓ 7 tokens"),
+        "previous turn usage leaked into a new conversation: {visible}"
+    );
     exit_with_slash(&mut child, &mut terminal);
     server.join().unwrap();
 }
@@ -470,6 +773,24 @@ fn composer_exits_when_its_controlling_pty_hangs_up() {
 }
 
 #[test]
+fn bracketed_paste_with_an_incomplete_escape_preserves_unicode_and_keeps_tui_alive() {
+    let _serial = serial_terminal_test();
+    let (mut child, mut terminal) = spawn_terminal(&[]);
+    let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
+    wait_for_raw_mode(&terminal, Duration::from_secs(2));
+    terminal
+        .write_all("\u{1b}[200~\u{1b}中文👩‍💻\u{1b}[201~".as_bytes())
+        .unwrap();
+    let output = read_until(&mut terminal, "中文👩‍💻", Duration::from_secs(3));
+    assert!(output.contains("中文👩‍💻"), "{output}");
+    assert!(child.try_wait().unwrap().is_none());
+    terminal.write_all(b"\x03").unwrap();
+    let cleared = read_until(&mut terminal, "Input cleared", Duration::from_secs(3));
+    assert!(cleared.contains("Input cleared"), "{cleared}");
+    exit_with_slash(&mut child, &mut terminal);
+}
+
+#[test]
 fn composer_collapses_large_paste_expands_on_submit_and_completes_mid_input_slash() {
     let _serial = serial_terminal_test();
     let (mut child, mut terminal) = spawn_terminal(&[]);
@@ -682,12 +1003,26 @@ fn theme_picker_previews_without_persisting_on_escape() {
     let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
 
     terminal.write_all(b"/theme\r").unwrap();
-    let initial = read_until(&mut terminal, "Preview · demo.rs", Duration::from_secs(3));
+    let mut initial = read_until(&mut terminal, "Preview · demo.rs", Duration::from_secs(3));
+    if !initial.contains("+ let message = \"after\";") {
+        initial.push_str(&read_until(
+            &mut terminal,
+            "+ let message = \"after\";",
+            Duration::from_secs(3),
+        ));
+    }
     assert!(initial.contains("- let message = \"before\";"));
     assert!(initial.contains("+ let message = \"after\";"));
 
     terminal.write_all(b"\x14").unwrap();
-    let syntax = read_until(&mut terminal, "syntax off", Duration::from_secs(3));
+    let mut syntax = read_until(&mut terminal, "syntax off", Duration::from_secs(3));
+    if !syntax.contains("Ctrl-T toggles code syntax highlighting") {
+        syntax.push_str(&read_until(
+            &mut terminal,
+            "Ctrl-T toggles code syntax highlighting",
+            Duration::from_secs(3),
+        ));
+    }
     assert!(syntax.contains("Ctrl-T toggles code syntax highlighting"));
 
     terminal.write_all(b"\x1b[B").unwrap();
@@ -1073,11 +1408,14 @@ fn active_turn_composer_ctrl_c_interrupts_and_returns_to_idle_input() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let (request_ready_tx, request_ready_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::channel();
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let _ = read_request(&mut stream);
         request_ready_tx.send(()).unwrap();
-        thread::sleep(Duration::from_millis(500));
+        if release_rx.recv_timeout(Duration::from_secs(10)).is_err() {
+            return;
+        }
         let response = text_stream("MUST_NOT_COMMIT");
         let _ = write!(
             stream,
@@ -1088,15 +1426,17 @@ fn active_turn_composer_ctrl_c_interrupts_and_returns_to_idle_input() {
     });
     let base_url = format!("HARNESS_BASE_URL=http://{address}");
     let (mut child, mut terminal) = spawn_terminal(&[&base_url]);
-    let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
+    let ready = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
+    assert!(ready.contains("? for shortcuts"), "{ready}");
+    wait_for_raw_mode(&terminal, Duration::from_secs(2));
 
     terminal.write_all(b"cancel this active turn\r").unwrap();
-    let _ = read_until(&mut terminal, "esc to interrupt", Duration::from_secs(5));
-    request_ready_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("active request was not fully received before interrupt");
+    let active = read_until(&mut terminal, "esc to interrupt", Duration::from_secs(5));
+    assert!(active.contains("esc to interrupt"), "{active}");
+    wait_for_request_while_reading(&mut terminal, &request_ready_rx, Duration::from_secs(5));
     terminal.write_all(b"\x03").unwrap();
     let interrupted = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
+    release_tx.send(()).unwrap();
     assert!(interrupted.contains("Interrupted"));
     assert!(!interrupted.contains("MUST_NOT_COMMIT"));
 
@@ -1157,13 +1497,15 @@ fn active_turn_composer_escape_interrupts_and_returns_to_idle_input() {
     terminal
         .write_all(b"cancel this active turn with escape\r")
         .unwrap();
-    let active = read_until(&mut terminal, "esc to interrupt", Duration::from_secs(5));
+    let mut active = read_until(&mut terminal, "esc to interrupt", Duration::from_secs(5));
     assert!(active.matches('─').count() >= 2, "{active}");
     assert!(!active.contains("\u{1b}7"), "{active}");
     assert!(!active.contains("\u{1b}8"), "{active}");
-    request_ready_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("active request was not fully received before interrupt");
+    active.push_str(&wait_for_request_while_reading(
+        &mut terminal,
+        &request_ready_rx,
+        Duration::from_secs(5),
+    ));
     let partial = if active.contains("PARTIAL_BEFORE_ESCAPE") {
         active
     } else {
@@ -1309,6 +1651,7 @@ fn idle_terminal_notification_cancels_on_activity_and_rearms_after_next_turn() {
         "Updated UI setting preferredNotifChannel.",
         Duration::from_secs(3),
     );
+    wait_for_raw_mode(&terminal, Duration::from_secs(2));
     terminal
         .write_all(b"/config messageIdleNotifThresholdMs=1000\r")
         .unwrap();
@@ -1317,6 +1660,7 @@ fn idle_terminal_notification_cancels_on_activity_and_rearms_after_next_turn() {
         "Updated UI setting messageIdleNotifThresholdMs.",
         Duration::from_secs(3),
     );
+    wait_for_raw_mode(&terminal, Duration::from_secs(2));
 
     terminal.write_all(b"first idle turn\r").unwrap();
     let first = read_until(&mut terminal, "FIRST_IDLE_TURN", Duration::from_secs(10));
@@ -1482,7 +1826,7 @@ fn permission_escape_denies_only_the_action_and_keeps_the_tui_alive() {
         "Do you want to proceed?",
         Duration::from_secs(5),
     );
-    assert!(prompt.contains("╭─ Bash permission"), "{prompt}");
+    assert!(prompt.contains("Bash · Permission required"), "{prompt}");
     assert!(prompt.contains("Command"), "{prompt}");
     assert!(
         prompt.contains("$ printf ESCAPE_TOOL_MUST_NOT_RUN"),
@@ -1642,7 +1986,7 @@ fn exact_session_permission_is_reused_without_a_second_prompt() {
         "Do you want to proceed?",
         Duration::from_secs(5),
     );
-    assert!(output.contains("╭─ Bash permission"), "{output}");
+    assert!(output.contains("Bash · Permission required"), "{output}");
     assert!(output.contains("Yes · allow once"), "{output}");
     assert!(!output.contains("Proposed action"), "{output}");
     terminal.write_all(b"\x1b[B\r").unwrap();
@@ -1655,7 +1999,6 @@ fn exact_session_permission_is_reused_without_a_second_prompt() {
         output.matches("Permission required").count() <= 2,
         "{output}"
     );
-    assert!(output.contains("Allowed exact action for this session"));
 
     if !output.contains("? for shortcuts") {
         let _ = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(3));
@@ -1666,6 +2009,123 @@ fn exact_session_permission_is_reused_without_a_second_prompt() {
 
 fn spawn_terminal(extra_env: &[&str]) -> (Child, File) {
     spawn_terminal_with_args(extra_env, &[])
+}
+
+#[test]
+fn startup_screen_has_aligned_identity_model_workspace_and_composer() {
+    let _serial = serial_terminal_test();
+    let (mut child, mut terminal) = spawn_terminal(&["NO_COLOR="]);
+    let output = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
+    let mut screen = vt_screen::Screen::new(100, 30);
+    screen.feed(&output);
+    screen.capture("startup");
+    let rendered = screen.text();
+    assert!(
+        rendered.contains("╭───────╮   open-agent-harness"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("│  >_   │"), "{rendered}");
+    assert!(rendered.contains("❯"), "{rendered}");
+    assert!(rendered.contains("? for shortcuts"), "{rendered}");
+    exit_with_slash(&mut child, &mut terminal);
+}
+
+#[test]
+fn multiline_followup_permission_and_tool_output_render_as_one_conversation() {
+    let _serial = serial_terminal_test();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        for step in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request(&mut stream);
+            let body = match step {
+                0 => {
+                    ready_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    text_stream("First turn finished.")
+                }
+                1 => {
+                    assert!(request.contains("line one\\nline two"), "{request}");
+                    single_tool_stream(
+                        "render-output",
+                        "printf 'first output\\nsecond output\\nthird output\\nfourth output\\n'",
+                    )
+                }
+                _ => text_stream(
+                    "## Summary\n\n- Preserved the multiline follow-up.\n- Rendered the command output.\n\nWORKFLOW_COMPLETE",
+                ),
+            };
+            write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let base_url = format!("HARNESS_BASE_URL=http://{address}");
+    let (mut child, mut terminal) = spawn_terminal(&[&base_url, "NO_COLOR="]);
+    let mut output = read_until(&mut terminal, "? for shortcuts", Duration::from_secs(5));
+    wait_for_raw_mode(&terminal, Duration::from_secs(2));
+    terminal.write_all(b"show workflow\r").unwrap();
+    output.push_str(&read_until(
+        &mut terminal,
+        "esc to interrupt",
+        Duration::from_secs(5),
+    ));
+    output.push_str(&wait_for_request_while_reading(
+        &mut terminal,
+        &ready_rx,
+        Duration::from_secs(5),
+    ));
+    terminal
+        .write_all(b"\x1b[200~line one\nline two\x1b[201~")
+        .unwrap();
+    output.push_str(&read_until(
+        &mut terminal,
+        "line two",
+        Duration::from_secs(3),
+    ));
+    let mut active = vt_screen::Screen::new(100, 30);
+    active.feed(&output);
+    active.capture("active-multiline");
+    assert!(active.text().contains("line one\n  line two"));
+    terminal.write_all(b"\r").unwrap();
+    output.push_str(&read_until(
+        &mut terminal,
+        "Queued for the next turn",
+        Duration::from_secs(3),
+    ));
+    release_tx.send(()).unwrap();
+    output.push_str(&read_until(
+        &mut terminal,
+        "Do you want to proceed?",
+        Duration::from_secs(5),
+    ));
+    let mut permission = vt_screen::Screen::new(100, 30);
+    permission.feed(&output);
+    permission.capture("permission");
+    assert!(permission.text().contains("1. Yes"));
+    terminal.write_all(b"1\r").unwrap();
+    output.push_str(&read_until(
+        &mut terminal,
+        "WORKFLOW_COMPLETE",
+        Duration::from_secs(5),
+    ));
+    if !output.ends_with("? for shortcuts") {
+        output.push_str(&read_available(&mut terminal, Duration::from_millis(150)));
+    }
+    let mut complete = vt_screen::Screen::new(100, 30);
+    complete.feed(&output);
+    complete.capture("conversation");
+    let visible = complete.text();
+    assert!(
+        visible
+            .contains("⎿  first output\n     second output\n     third output\n     fourth output"),
+        "{visible}"
+    );
+    assert_eq!(visible.matches("WORKFLOW_COMPLETE").count(), 1, "{visible}");
+    assert!(!visible.contains("Working…"), "{visible}");
+    exit_with_slash(&mut child, &mut terminal);
+    server.join().unwrap();
 }
 
 #[test]
@@ -1698,15 +2158,36 @@ fn closing_terminal_exits_even_when_sighup_delivery_is_blocked() {
     wait_for_raw_mode(&terminal, Duration::from_secs(2));
     terminal.write_all(b"keep the request active\r").unwrap();
     let _ = read_until(&mut terminal, "esc to interrupt", Duration::from_secs(3));
-    request_seen_rx
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap();
+    wait_for_request_while_reading(&mut terminal, &request_seen_rx, Duration::from_secs(10));
 
     drop(terminal);
     let status = wait_for_exit(&mut child, None, Duration::from_secs(3));
     assert_eq!(status.code(), Some(128 + libc::SIGHUP));
     release_tx.send(()).unwrap();
     server.join().unwrap();
+}
+
+fn wait_for_request_while_reading(
+    terminal: &mut File,
+    ready: &mpsc::Receiver<()>,
+    timeout: Duration,
+) -> String {
+    let started = Instant::now();
+    let mut output = String::new();
+    loop {
+        match ready.try_recv() {
+            Ok(()) => return output,
+            Err(mpsc::TryRecvError::Disconnected) => panic!("mock server disconnected: {output}"),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        assert!(
+            started.elapsed() < timeout,
+            "request not received: {output}"
+        );
+        // A real terminal keeps consuming output. Pausing the PTY reader while
+        // waiting for HTTP can block a complete render frame before send().
+        output.push_str(&read_available(terminal, Duration::from_millis(20)));
+    }
 }
 
 fn serial_terminal_test() -> MutexGuard<'static, ()> {
@@ -1725,6 +2206,15 @@ fn spawn_terminal_with_options(
     extra_env: &[&str],
     extra_args: &[&str],
     block_sighup: bool,
+) -> (Child, File) {
+    spawn_terminal_in(extra_env, extra_args, block_sighup, None)
+}
+
+fn spawn_terminal_in(
+    extra_env: &[&str],
+    extra_args: &[&str],
+    block_sighup: bool,
+    cwd: Option<&std::path::Path>,
 ) -> (Child, File) {
     let mut master = -1;
     let mut slave = -1;
@@ -1758,8 +2248,14 @@ fn spawn_terminal_with_options(
     assert!(stdout >= 0 && stderr >= 0);
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_open-agent-harness"));
+    command.arg("--bare");
+    if !extra_args.contains(&"--session-state-root") {
+        command.arg("--no-session-persistence");
+    }
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
     command
-        .args(["--bare", "--no-session-persistence"])
         .args(extra_args)
         .env("NO_COLOR", "1")
         .env_remove("HARNESS_API_KEY")
@@ -1769,7 +2265,11 @@ fn spawn_terminal_with_options(
         .stderr(unsafe { Stdio::from_raw_fd(stderr) });
     for entry in extra_env {
         let (name, value) = entry.split_once('=').unwrap();
-        command.env(name, value);
+        if name == "NO_COLOR" && value.is_empty() {
+            command.env_remove(name);
+        } else {
+            command.env(name, value);
+        }
     }
     unsafe {
         command.pre_exec(move || {
@@ -1810,8 +2310,10 @@ fn read_until(terminal: &mut File, needle: &str, timeout: Duration) -> String {
             Ok(0) => break,
             Ok(count) => {
                 output.extend_from_slice(&buffer[..count]);
-                if String::from_utf8_lossy(&output).contains(needle) {
-                    return String::from_utf8_lossy(&output).into_owned();
+                if let Ok(text) = std::str::from_utf8(&output) {
+                    if text.contains(needle) {
+                        return text.to_owned();
+                    }
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -1829,11 +2331,28 @@ fn read_until(terminal: &mut File, needle: &str, timeout: Duration) -> String {
     )
 }
 
+fn read_command_ready(terminal: &mut File, needle: &str) -> String {
+    let mut output = read_until(terminal, needle, Duration::from_secs(5));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !output.contains("? for shortcuts") {
+        assert!(
+            Instant::now() < deadline,
+            "composer did not return after {needle:?}: {output}"
+        );
+        output.push_str(&read_available(terminal, Duration::from_millis(20)));
+    }
+    wait_for_raw_mode(terminal, Duration::from_secs(2));
+    output
+}
+
 fn read_available(terminal: &mut File, timeout: Duration) -> String {
     let started = Instant::now();
     let mut output = Vec::new();
     let mut buffer = [0u8; 8192];
-    while started.elapsed() < timeout {
+    while started.elapsed() < timeout
+        || (std::str::from_utf8(&output).is_err()
+            && started.elapsed() < timeout + Duration::from_millis(200))
+    {
         match terminal.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => output.extend_from_slice(&buffer[..count]),
@@ -1846,7 +2365,7 @@ fn read_available(terminal: &mut File, timeout: Duration) -> String {
             Err(error) => panic!("terminal read failed: {error}"),
         }
     }
-    String::from_utf8_lossy(&output).into_owned()
+    String::from_utf8(output).expect("PTY observation ended inside a UTF-8 character")
 }
 
 fn open_slash_palette(terminal: &mut File) -> String {

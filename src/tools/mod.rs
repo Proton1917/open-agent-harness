@@ -1646,6 +1646,81 @@ impl ToolContext {
         self.apply_file_checkpoint(checkpoint, max_message_count, true)
     }
 
+    pub(crate) fn file_history_message_positions(&self) -> Result<BTreeMap<uuid::Uuid, usize>> {
+        let histories = self
+            .file_histories
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut positions = BTreeMap::new();
+        for history in histories {
+            for (id, position) in history.message_positions()? {
+                if positions
+                    .insert(id, position)
+                    .is_some_and(|old| old != position)
+                {
+                    bail!("跨 workspace checkpoint message_count 不一致")
+                }
+            }
+        }
+        Ok(positions)
+    }
+
+    pub(crate) fn restore_file_history_message_positions(
+        &self,
+        positions: &BTreeMap<uuid::Uuid, usize>,
+    ) -> Result<()> {
+        if positions.is_empty() {
+            return Ok(());
+        }
+        let before = self.file_history_message_positions()?;
+        let histories = self
+            .file_histories
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for (index, history) in histories.iter().enumerate() {
+            if let Err(mut error) = history.set_message_positions(positions) {
+                for changed in &histories[..index] {
+                    if let Err(rollback) = changed.set_message_positions(&before) {
+                        error = error.context(format!("checkpoint 位置恢复失败: {rollback:#}"));
+                    }
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rebase_file_history_message_positions(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Result<()> {
+        if start >= end {
+            bail!("checkpoint 压缩区间无效")
+        }
+        let positions = self
+            .file_history_message_positions()?
+            .into_iter()
+            .map(|(id, position)| {
+                let next = if position >= end {
+                    position - (end - start) + 1
+                } else if position > start {
+                    start
+                } else {
+                    position
+                };
+                (id, next)
+            })
+            .collect();
+        self.restore_file_history_message_positions(&positions)
+    }
+
     pub fn diff_file_checkpoint(
         &self,
         checkpoint: uuid::Uuid,
@@ -3086,21 +3161,34 @@ impl ToolContext {
     /// relative and every component must still be a real directory rather
     /// than a symlink.
     pub async fn restore_persisted_cwd(&self, root_key: &str, relative: &Path) -> Result<()> {
+        let (cwd, root) = Self::resolve_persisted_cwd(&self.trusted_roots(), root_key, relative)?;
+        self.switch_workspace(cwd, root).await
+    }
+
+    /// Validates a saved cwd against a caller's explicit roots without
+    /// changing the live workspace or its file-history bindings.
+    pub fn resolve_persisted_cwd(
+        roots: &[PathBuf],
+        root_key: &str,
+        relative: &Path,
+    ) -> Result<(PathBuf, PathBuf)> {
+        if roots.len() > MAX_TRUSTED_WORKSPACE_ROOTS {
+            bail!("可信工作区根目录超过安全上限")
+        }
         if root_key.len() != 32 || !root_key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             bail!("persisted current root key 必须是 32 位十六进制标识")
         }
         validate_persisted_relative_cwd(relative)?;
-        let mut matches = self
-            .trusted_roots()
-            .into_iter()
+        let mut matches = roots
+            .iter()
             .filter(|root| workspace_key(root) == root_key)
             .collect::<Vec<_>>();
         if matches.len() != 1 {
             bail!("persisted current root 不再唯一匹配本次显式信任的 workspace")
         }
-        let root = matches.pop().expect("one trusted root match");
+        let root = matches.pop().expect("one trusted root match").to_path_buf();
         let cwd = canonicalize_restored_cwd(&root, relative)?;
-        self.switch_workspace(cwd, root).await
+        Ok((cwd, root))
     }
 
     /// Persists the physical cwd reported by a successful foreground shell.

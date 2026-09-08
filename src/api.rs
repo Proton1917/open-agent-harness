@@ -448,6 +448,16 @@ struct SseFrameCursor {
 
 impl SseFrameCursor {
     fn next_frame(&mut self, buffer: &[u8], eof: bool) -> Option<Range<usize>> {
+        if self.scan_index == 0 {
+            const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
+            if !eof && buffer.len() < UTF8_BOM.len() && UTF8_BOM.starts_with(buffer) {
+                return None;
+            }
+            if buffer.starts_with(UTF8_BOM) {
+                self.frame_start = UTF8_BOM.len();
+                self.scan_index = self.frame_start;
+            }
+        }
         while self.scan_index < buffer.len() {
             #[cfg(test)]
             {
@@ -1145,6 +1155,21 @@ mod tests {
         assert_eq!(find_frame_end(buffer), Some((9, 2)));
         assert_eq!(frame_data(&buffer[..9]).unwrap().as_deref(), Some("one"));
         assert_eq!(find_frame_end(b"data: one\r\r"), Some((9, 2)));
+    }
+
+    #[test]
+    fn sse_bom_can_span_chunks_and_is_only_ignored_at_stream_start() {
+        let buffer = b"\xef\xbb\xbfdata: one\r\n\r\n";
+        let mut cursor = SseFrameCursor::default();
+        for length in 0..buffer.len() {
+            assert!(cursor.next_frame(&buffer[..length], false).is_none());
+        }
+        let frame = cursor.next_frame(buffer, false).unwrap();
+        assert_eq!(frame_data(&buffer[frame]).unwrap().as_deref(), Some("one"));
+        let mut extended = buffer.to_vec();
+        extended.extend_from_slice(b"\xef\xbb\xbfdata: two\n\n");
+        let frame = cursor.next_frame(&extended, false).unwrap();
+        assert_eq!(frame_data(&extended[frame]).unwrap(), None);
     }
 
     #[test]
