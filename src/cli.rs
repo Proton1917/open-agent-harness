@@ -283,6 +283,10 @@ pub struct Cli {
     #[arg(long)]
     pub dangerously_skip_permissions: bool,
 
+    /// Make bypass permissions available in the terminal mode cycle without enabling it at startup.
+    #[arg(long)]
+    pub allow_dangerously_skip_permissions: bool,
+
     /// Restrict the model-visible tool set (comma-separated, repeatable).
     #[arg(long, value_delimiter = ',')]
     pub tools: Option<Vec<String>>,
@@ -345,6 +349,21 @@ pub struct Cli {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bypass_availability_is_distinct_from_starting_in_bypass_mode() {
+        let allowed =
+            Cli::try_parse_from(["open-agent-harness", "--allow-dangerously-skip-permissions"])
+                .unwrap();
+        assert!(allowed.allow_dangerously_skip_permissions);
+        assert!(!allowed.dangerously_skip_permissions);
+        assert_eq!(allowed.permission_mode, None);
+        for mode in ["bypass-permissions", "bypassPermissions"] {
+            let cli =
+                Cli::try_parse_from(["open-agent-harness", "--permission-mode", mode]).unwrap();
+            assert_eq!(cli.permission_mode, Some(PermissionMode::BypassPermissions));
+        }
+    }
 
     #[test]
     fn permission_mode_accepts_dont_ask_cli_spellings() {

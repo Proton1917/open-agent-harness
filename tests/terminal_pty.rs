@@ -665,6 +665,115 @@ fn shortcut_help_permission_changes_and_timed_double_exit_are_real() {
 }
 
 #[test]
+fn authorized_bypass_can_be_reentered_after_leaving_it() {
+    let _serial = serial_terminal_test();
+    for args in [
+        vec!["--dangerously-skip-permissions"],
+        vec!["--permission-mode", "bypassPermissions"],
+        vec![
+            "--settings",
+            r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+        ],
+    ] {
+        let (mut child, mut terminal) = spawn_terminal_with_args(&[], &args);
+        read_until(
+            &mut terminal,
+            "bypass permissions on",
+            Duration::from_secs(5),
+        );
+        wait_for_raw_mode(&terminal, Duration::from_secs(2));
+        for expected in [
+            "default mode",
+            "accept edits mode",
+            "plan mode",
+            "bypass permissions mode",
+        ] {
+            terminal.write_all(b"\x1b[Z").unwrap();
+            read_until(&mut terminal, expected, Duration::from_secs(3));
+        }
+        terminal.write_all(b"/status\r").unwrap();
+        read_until(
+            &mut terminal,
+            "permission: bypassPermissions",
+            Duration::from_secs(3),
+        );
+        exit_with_slash(&mut child, &mut terminal);
+    }
+}
+
+#[test]
+fn optional_bypass_starts_normal_then_runs_a_tool_without_confirmation() {
+    let _serial = serial_terminal_test();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = thread::spawn(move || {
+        for (index, response) in [
+            single_tool_stream("bypass-fixture", "printf BYPASS_EXECUTED"),
+            text_stream("BYPASS_FLOW_DONE"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("bypass mock request did not arrive: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let request = read_request(&mut stream);
+            if index == 1 {
+                let request: serde_json::Value =
+                    serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+                let results = request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|message| message["content"].as_array().into_iter().flatten())
+                    .filter(|block| block["type"] == "tool_result")
+                    .collect::<Vec<_>>();
+                assert!(
+                    results.iter().any(|result| result["is_error"] == false
+                        && result["content"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("BYPASS_EXECUTED"))),
+                    "{results:?}"
+                );
+            }
+            write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}", response.len()).unwrap();
+        }
+    });
+    let (mut child, mut terminal) = spawn_terminal_with_args(
+        &[&format!("HARNESS_BASE_URL=http://{address}")],
+        &["--allow-dangerously-skip-permissions"],
+    );
+    read_command_ready(&mut terminal, "? for shortcuts");
+    terminal.write_all(b"/status\r").unwrap();
+    read_command_ready(&mut terminal, "permission: default");
+    for expected in ["accept edits mode", "plan mode", "bypass permissions mode"] {
+        terminal.write_all(b"\x1b[Z").unwrap();
+        read_until(&mut terminal, expected, Duration::from_secs(3));
+    }
+    terminal.write_all(b"run the bypass fixture\r").unwrap();
+    let output = read_until(&mut terminal, "BYPASS_FLOW_DONE", Duration::from_secs(8));
+    assert!(!output.contains("Do you want to proceed?"), "{output}");
+    wait_for_raw_mode(&terminal, Duration::from_secs(2));
+    read_available(&mut terminal, Duration::from_millis(150));
+    terminal.write_all(b"\x1b[Z").unwrap();
+    read_until(&mut terminal, "default mode", Duration::from_secs(3));
+    exit_with_slash(&mut child, &mut terminal);
+    server.join().unwrap();
+}
+
+#[test]
 fn terminal_panel_is_explicit_and_restores_the_live_composer() {
     let _serial = serial_terminal_test();
     let programs = tempfile::tempdir().unwrap();

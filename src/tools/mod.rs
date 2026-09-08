@@ -1915,6 +1915,10 @@ impl ToolContext {
         self.permissions.set_terminal_user_mode(next)
     }
 
+    pub fn cycle_terminal_permission_mode(&self) -> Result<PermissionMode> {
+        self.set_terminal_permission_mode(self.permissions.next_terminal_mode())
+    }
+
     pub fn set_skill_sources(&self, sources: Vec<SkillSource>) -> Result<()> {
         for source in &sources {
             source.validate()?;
@@ -6477,6 +6481,27 @@ mod tests {
         assert_eq!(
             context.skill("source-refresh-fixture").unwrap().trust,
             crate::skills::SkillTrust::Project
+        );
+    }
+
+    #[test]
+    fn child_context_cannot_use_authorized_terminal_bypass_cycle() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut context = ToolContext::new(
+            workspace.path().to_owned(),
+            PermissionManager::new(PermissionMode::Default, true, vec![], vec![])
+                .with_terminal_bypass(true),
+        );
+        context.set_agent_depth(1);
+        assert!(context.cycle_terminal_permission_mode().is_err());
+        assert!(
+            context
+                .set_terminal_permission_mode(PermissionMode::BypassPermissions)
+                .is_err()
+        );
+        assert_eq!(
+            context.permissions.effective_mode(),
+            PermissionMode::Default
         );
     }
 

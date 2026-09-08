@@ -23,6 +23,7 @@ pub enum PermissionMode {
     Default,
     AcceptEdits,
     Plan,
+    #[value(alias = "bypassPermissions")]
     BypassPermissions,
     #[value(name = "dont-ask", alias = "dontAsk")]
     DontAsk,
@@ -112,6 +113,7 @@ pub struct RecentPermissionPrompt {
 pub struct PermissionManager {
     pub mode: PermissionMode,
     pub interactive: bool,
+    terminal_bypass_authorized: bool,
     allow: Vec<String>,
     deny: Vec<String>,
     session_grants: Arc<RwLock<Vec<SessionGrant>>>,
@@ -197,6 +199,7 @@ impl PermissionManager {
         Self {
             mode,
             interactive,
+            terminal_bypass_authorized: false,
             allow,
             deny,
             session_grants: Arc::new(RwLock::new(Vec::new())),
@@ -217,6 +220,17 @@ impl PermissionManager {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = rules;
         Ok(())
+    }
+
+    /// Explicit root-terminal opt-in adds a selectable mode, without changing
+    /// the effective permission mode or authorizing any tool by itself.
+    pub fn with_terminal_bypass(mut self, authorized: bool) -> Self {
+        self.terminal_bypass_authorized = authorized;
+        self
+    }
+
+    pub fn terminal_bypass_available(&self) -> bool {
+        self.terminal_bypass_authorized || self.mode == PermissionMode::BypassPermissions
     }
 
     pub fn user_rules(&self) -> UserPermissionRules {
@@ -293,6 +307,7 @@ impl PermissionManager {
         Self {
             mode: self.mode,
             interactive: self.interactive,
+            terminal_bypass_authorized: self.terminal_bypass_authorized,
             allow: self.allow.clone(),
             deny: self.deny.clone(),
             session_grants: Arc::clone(&self.session_grants),
@@ -392,17 +407,35 @@ impl PermissionManager {
         if self.mode == PermissionMode::Plan && next != PermissionMode::Plan {
             bail!("plan mode is locked by startup configuration")
         }
-        if !matches!(
+        let ordinary_mode = matches!(
             next,
             PermissionMode::Default | PermissionMode::AcceptEdits | PermissionMode::Plan
-        ) {
-            bail!("terminal mode cycling cannot enable bypass permissions")
+        );
+        if !(ordinary_mode
+            || next == PermissionMode::BypassPermissions && self.terminal_bypass_available())
+        {
+            bail!(
+                "bypass mode requires an explicit startup mode or --allow-dangerously-skip-permissions"
+            )
         }
         *self
             .session_mode
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(next);
         Ok(self.effective_mode())
+    }
+
+    pub fn next_terminal_mode(&self) -> PermissionMode {
+        match self.effective_mode() {
+            PermissionMode::Default => PermissionMode::AcceptEdits,
+            PermissionMode::AcceptEdits => PermissionMode::Plan,
+            PermissionMode::Plan if self.terminal_bypass_available() => {
+                PermissionMode::BypassPermissions
+            }
+            PermissionMode::Plan | PermissionMode::BypassPermissions | PermissionMode::DontAsk => {
+                PermissionMode::Default
+            }
+        }
     }
 
     pub fn exit_plan_mode(&self) -> Result<bool> {
@@ -3339,6 +3372,124 @@ mod tests {
                 .is_err()
         );
         assert_eq!(locked.effective_mode(), PermissionMode::Plan);
+    }
+
+    #[test]
+    fn terminal_cycle_includes_bypass_only_after_explicit_startup_authorization() {
+        let ordinary = PermissionManager::new(PermissionMode::Default, true, vec![], vec![]);
+        assert!(!ordinary.terminal_bypass_available());
+        for expected in [
+            PermissionMode::AcceptEdits,
+            PermissionMode::Plan,
+            PermissionMode::Default,
+        ] {
+            assert_eq!(
+                ordinary
+                    .set_terminal_user_mode(ordinary.next_terminal_mode())
+                    .unwrap(),
+                expected
+            );
+        }
+        assert!(
+            ordinary
+                .set_terminal_user_mode(PermissionMode::BypassPermissions)
+                .is_err()
+        );
+        let opt_in = ordinary.with_terminal_bypass(true);
+        assert_eq!(opt_in.effective_mode(), PermissionMode::Default);
+        let observer = opt_in.fork_for_context();
+        for expected in [
+            PermissionMode::AcceptEdits,
+            PermissionMode::Plan,
+            PermissionMode::BypassPermissions,
+            PermissionMode::Default,
+        ] {
+            assert_eq!(
+                opt_in
+                    .set_terminal_user_mode(opt_in.next_terminal_mode())
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(observer.effective_mode(), expected);
+        }
+        assert!(observer.terminal_bypass_available());
+        let bypass =
+            PermissionManager::new(PermissionMode::BypassPermissions, true, vec![], vec![]);
+        for expected in [
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Plan,
+            PermissionMode::BypassPermissions,
+        ] {
+            assert_eq!(
+                bypass
+                    .set_terminal_user_mode(bypass.next_terminal_mode())
+                    .unwrap(),
+                expected
+            );
+        }
+        let locked = PermissionManager::new(PermissionMode::Plan, true, vec![], vec![])
+            .with_terminal_bypass(true);
+        assert!(
+            locked
+                .set_terminal_user_mode(locked.next_terminal_mode())
+                .is_err()
+        );
+        assert_eq!(locked.effective_mode(), PermissionMode::Plan);
+    }
+
+    #[test]
+    fn selecting_bypass_changes_execution_and_preserves_explicit_rules() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&prompts);
+        let manager = PermissionManager::new(
+            PermissionMode::Default,
+            true,
+            vec![],
+            vec!["Write(blocked.txt)".to_owned()],
+        )
+        .with_terminal_bypass(true);
+        manager.set_prompt_handler(Some(Arc::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Ok(PermissionDecision::Deny)
+        })));
+        assert_eq!(
+            manager
+                .decide("Write", "output.txt", false, false, false)
+                .unwrap(),
+            PermissionDecision::Deny
+        );
+        assert_eq!(prompts.load(Ordering::SeqCst), 1);
+        manager
+            .set_terminal_user_mode(PermissionMode::BypassPermissions)
+            .unwrap();
+        assert_eq!(
+            manager
+                .decide("Write", "output.txt", false, false, false)
+                .unwrap(),
+            PermissionDecision::Allow
+        );
+        assert_eq!(prompts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            manager
+                .decide("Write", "blocked.txt", false, false, false)
+                .unwrap(),
+            PermissionDecision::Deny
+        );
+        manager
+            .set_user_rules(UserPermissionRules {
+                ask: vec!["Bash(*)".to_owned()],
+                ..UserPermissionRules::default()
+            })
+            .unwrap();
+        assert_eq!(
+            manager
+                .decide("Bash", "fixture", false, false, false)
+                .unwrap(),
+            PermissionDecision::Deny
+        );
+        assert_eq!(prompts.load(Ordering::SeqCst), 2);
     }
 
     #[test]

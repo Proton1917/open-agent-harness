@@ -43,6 +43,8 @@ struct Case {
     #[serde(default)]
     request_contains: Vec<String>,
     #[serde(default)]
+    tool_result_contains: Vec<String>,
+    #[serde(default)]
     exit: bool,
 }
 #[derive(Deserialize)]
@@ -408,6 +410,23 @@ fn compare_external_reference_behaviors() {
                 assert!(
                     request_text.contains(expected),
                     "{}/{name}: request missing {expected}",
+                    case.name
+                );
+            }
+            let results = requests
+                .lock()
+                .unwrap()
+                .iter()
+                .flat_map(|request| request["messages"].as_array().into_iter().flatten())
+                .flat_map(|message| message["content"].as_array().into_iter().flatten())
+                .filter(|block| block["type"] == "tool_result" && block["is_error"] != true)
+                .map(|block| block["content"].clone())
+                .collect::<Vec<_>>();
+            let result_text = serde_json::to_string(&results).unwrap();
+            for expected in &case.tool_result_contains {
+                assert!(
+                    result_text.contains(expected),
+                    "{}/{name}: successful tool result missing {expected}",
                     case.name
                 );
             }

@@ -2694,6 +2694,7 @@ pub struct InputReadContext<'a> {
 
 pub struct InputReadActions<'a> {
     pub set_permission_mode: &'a mut dyn FnMut(PermissionMode) -> Result<PermissionMode>,
+    pub cycle_permission_mode: &'a mut dyn FnMut() -> Result<PermissionMode>,
     pub scheduled_prompt: &'a mut dyn FnMut() -> Result<Option<String>>,
     pub model_picker: &'a mut dyn FnMut() -> Result<ModelPickerOutcome>,
     pub rewind_picker: &'a mut dyn FnMut() -> Result<ModelPickerOutcome>,
@@ -4129,7 +4130,7 @@ fn show_keyboard_shortcuts() -> Result<()> {
         ("?", "Open keyboard shortcuts from an empty prompt"),
         (
             "Shift-Tab",
-            "Cycle default, accept edits and plan permissions",
+            "Cycle permissions, including bypass when authorized at startup",
         ),
         (
             "Shift-Esc",
@@ -5089,6 +5090,7 @@ impl InputEditor {
         } = context;
         let InputReadActions {
             set_permission_mode,
+            cycle_permission_mode,
             scheduled_prompt,
             model_picker,
             rewind_picker,
@@ -6555,7 +6557,7 @@ impl InputEditor {
                                 hint =
                                     format!("{} mode is locked for this session", mode_label(mode));
                             } else {
-                                match set_permission_mode(next_mode(mode)) {
+                                match cycle_permission_mode() {
                                     Ok(actual) => {
                                         mode = actual;
                                         hint = format!("{} mode", mode_label(mode));
@@ -9301,16 +9303,6 @@ fn line_end(value: &str, index: usize) -> usize {
         .map_or(value.len(), |offset| index + offset)
 }
 
-fn next_mode(mode: PermissionMode) -> PermissionMode {
-    match mode {
-        PermissionMode::Default => PermissionMode::AcceptEdits,
-        PermissionMode::AcceptEdits => PermissionMode::Plan,
-        PermissionMode::Plan | PermissionMode::BypassPermissions | PermissionMode::DontAsk => {
-            PermissionMode::Default
-        }
-    }
-}
-
 fn mode_label(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Default => "default",
@@ -9586,18 +9578,6 @@ mod tests {
         );
         assert_eq!(move_visual_vertical(value, 0, -1, 4), None);
         assert_eq!(move_visual_vertical(value, value.len(), 1, 4), None);
-    }
-
-    #[test]
-    fn mode_cycle_never_enters_bypass() {
-        assert_eq!(
-            next_mode(PermissionMode::Default),
-            PermissionMode::AcceptEdits
-        );
-        assert_eq!(next_mode(PermissionMode::AcceptEdits), PermissionMode::Plan);
-        assert_eq!(next_mode(PermissionMode::Plan), PermissionMode::Default);
-        assert_eq!(next_mode(PermissionMode::DontAsk), PermissionMode::Default);
-        assert_eq!(mode_label(PermissionMode::DontAsk), "don't ask");
     }
 
     #[test]

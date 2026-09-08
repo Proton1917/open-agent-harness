@@ -183,6 +183,8 @@ OAH_DIFFERENTIAL_SPEC="$HOME/.open-agent-harness/testing/terminal-reference.json
 
 这个入口需要显式参考配置，因此不放进默认 CI；默认 `cargo test` 仍覆盖同类核心行为的独立 PTY、权限、协议和状态测试。修改交互时应同时运行相应差分场景，失败时检查真实界面和请求，不能只修改期望值来适配实现。覆盖账本的条目完成也不能代替行为测试。
 
+`tests/fixtures/terminal-bypass-cases.json` 另含显式授权后的 bypass 循环与实际执行场景，可作为外部 JSON 的 `cases`。双方适配器应加入 `--allow-dangerously-skip-permissions`，从普通模式开始，并移除工具预授权规则，让用例验证确实由模式切换放行。只在隔离测试配置中处理参考 CLI 的首次提示。
+
 ## Pull Request 检查表
 
 - [ ] Harness 核心与主体可执行程序仍以 Rust 实现；辅助工具透明、范围明确且理由充分。

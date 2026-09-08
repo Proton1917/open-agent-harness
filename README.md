@@ -301,7 +301,9 @@ Five modes are available:
 - `accept-edits` — allow file edits while continuing to confirm other sensitive actions.
 - `plan` — blocks workspace mutations and command execution; planning and session metadata may still be stored.
 - `dont-ask` / `dontAsk` — never opens a permission prompt; explicit allows and intrinsically safe reads may proceed, while anything that would require a question is denied. Explicit deny and plan restrictions still win.
-- `bypass-permissions` — skip interactive confirmations at your own risk; explicit trusted and project deny rules still win.
+- `bypass-permissions` / `bypassPermissions` — skip ordinary interactive confirmations; explicit deny rules and explicitly configured ask rules still apply.
+
+Start directly in this mode with `oah --dangerously-skip-permissions` (or `--permission-mode bypass-permissions`). To start normally while making bypass available, use `oah --allow-dangerously-skip-permissions`. With either explicit startup authorization, Shift-Tab cycles `default → accept edits → plan → bypass permissions → default`, including returning to bypass after leaving it. Without authorization, the cycle remains `default → accept edits → plan → default`. These flags do not answer clarification questions such as AskUserQuestion.
 
 Here, “permission” means **you** deciding what an agent may do to **your** machine. In Anthropic’s vocabulary, “permission” begins with the company deciding whether **you** may exist in its user list. The difference speaks for itself.
 
@@ -620,7 +622,9 @@ Command hook 会从 stdin 收到一个 JSON object，其中包含 `hook_event_na
 - `accept-edits` —— 文件编辑放行，其余仍需确认。
 - `plan` —— 禁止修改工作区和执行命令；规划状态与会话 metadata 仍可落盘。
 - `dont-ask` / `dontAsk` —— 永不弹权限问题；显式 allow 与内在安全的只读可继续，任何本来需要提问的操作直接拒绝；显式 deny 与 plan 限制仍优先。
-- `bypass-permissions` —— 跳过交互确认，风险自担；受信与项目的显式 deny 规则仍然优先。
+- `bypass-permissions` / `bypassPermissions` —— 跳过普通权限确认；显式 deny 和你单独配置的 ask 规则仍然有效。
+
+`oah --dangerously-skip-permissions`（或 `--permission-mode bypass-permissions`）直接进入此模式。`oah --allow-dangerously-skip-permissions` 从普通模式启动，同时允许以后选择 bypass。显式授权后，Shift-Tab 按 `default → accept edits → plan → bypass permissions → default` 循环，切走后可以切回来；未授权时保持原来的三模式循环。AskUserQuestion 这类需求澄清仍由用户回答。
 
 注意这里“权限”的含义：是**你**授权 agent 能对**你的**机器做什么。而在 Anthropic 的词典里，“权限”首先是它授权**你**能不能存在于它的用户列表里。两种权限观，高下自见。
 

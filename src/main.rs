@@ -707,7 +707,8 @@ async fn run(
         !cli.print && io::stdin().is_terminal(),
         allow_rules,
         deny_rules,
-    );
+    )
+    .with_terminal_bypass(cli.allow_dangerously_skip_permissions);
     permissions.set_user_rules(ui_settings.permission_rules.clone())?;
     let mut tool_context = ToolContext::new(cwd.clone(), permissions);
     let sleep_inhibitor = SleepInhibitor::new();
@@ -1577,6 +1578,7 @@ async fn run(
                         let mut set_permission_mode = |next| {
                             command_context.set_terminal_permission_mode(next)
                         };
+                        let mut cycle_permission_mode = || command_context.cycle_terminal_permission_mode();
                         let quick_open_files = file_suggestions
                             .iter()
                             .filter(|file| !file.is_dir)
@@ -1746,6 +1748,7 @@ async fn run(
                                 },
                                 InputReadActions {
                                     set_permission_mode: &mut set_permission_mode,
+                                    cycle_permission_mode: &mut cycle_permission_mode,
                                     scheduled_prompt: &mut scheduled_prompt,
                                     model_picker: &mut model_picker,
                                     rewind_picker: &mut rewind_picker,

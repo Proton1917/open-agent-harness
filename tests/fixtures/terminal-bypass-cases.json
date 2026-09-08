@@ -1,0 +1,140 @@
+[
+  {
+    "name": "authorized-bypass-roundtrip-and-execution",
+    "responses": [
+      [
+        {
+          "type": "tool_use",
+          "id": "bypass-fixture",
+          "name": "Bash",
+          "input": {
+            "command": "printf BYPASS_DIFF_EXECUTED",
+            "description": "Display the local bypass fixture"
+          }
+        }
+      ],
+      [
+        {
+          "type": "text",
+          "text": "BYPASS_DIFF_DONE"
+        }
+      ]
+    ],
+    "steps": [
+      {
+        "expect": {
+          "reference": "custom API key"
+        }
+      },
+      {
+        "send": {
+          "reference": "\u001b[A\r"
+        }
+      },
+      {
+        "expect": {
+          "both": "? for shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b[Z"
+        },
+        "expect": {
+          "candidate": "accept edits mode",
+          "reference": "accept edits on"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b[Z"
+        },
+        "expect": {
+          "candidate": "plan mode",
+          "reference": "plan mode on"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b[Z"
+        },
+        "expect": {
+          "candidate": "bypass permissions mode",
+          "reference": "bypass permissions on"
+        }
+      },
+      {
+        "send": {
+          "both": "run a tool after selecting bypass\r"
+        },
+        "expect": {
+          "both": "BYPASS_DIFF_DONE"
+        },
+        "pause_ms": 400
+      },
+      {
+        "send": {
+          "both": "\u001b[Z"
+        },
+        "expect": {
+          "candidate": "default mode",
+          "reference": "? for shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b[Z"
+        },
+        "expect": {
+          "candidate": "accept edits mode",
+          "reference": "accept edits on"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b[Z"
+        },
+        "expect": {
+          "candidate": "plan mode",
+          "reference": "plan mode on"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b[Z"
+        },
+        "expect": {
+          "candidate": "bypass permissions mode",
+          "reference": "bypass permissions on"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b[Z"
+        },
+        "expect": {
+          "candidate": "default mode",
+          "reference": "? for shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        },
+        "pause_ms": 100
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        }
+      }
+    ],
+    "request_contains": [
+      "BYPASS_DIFF_EXECUTED"
+    ],
+    "exit": true,
+    "tool_result_contains": [
+      "BYPASS_DIFF_EXECUTED"
+    ]
+  }
+]
