@@ -146,3 +146,6 @@ Trusted `skillSources` imports standard workflow files/packages/collections thro
 
 
 Bypass permissions is selectable in the terminal after an explicit startup bypass mode or `--allow-dangerously-skip-permissions`; the latter keeps the initial mode unchanged. Permission state owns this four-mode cycle, while unapproved sessions retain the three-mode cycle. The CLI also accepts `bypassPermissions` as an alias. The dedicated bypass PTY comparison includes cycling away/back and executing a tool without an ordinary permission prompt.
+
+
+Startup permission defaults use trusted settings and remain overridable by explicit CLI mode selection. Plan is an initial/session mode rather than an immutable startup lock: root-terminal actions may change it, and the model-driven ExitPlanMode flow still requires explicit root-user approval. Plan entry records the current mode atomically and an approved exit restores it, falling back to default only when no earlier mode exists. The terminal review owns raw input and supports scrolling, rejection, and cancellation.

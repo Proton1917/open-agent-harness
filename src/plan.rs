@@ -1,6 +1,6 @@
 use std::{
     fs::OpenOptions,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, IsTerminal, Read},
     path::PathBuf,
     sync::Arc,
 };
@@ -149,9 +149,6 @@ impl Tool for ExitPlanModeTool {
         if context.permissions.effective_mode() != PermissionMode::Plan {
             bail!("当前不在 plan mode，不能提交 ExitPlanMode")
         }
-        if context.permissions.mode == PermissionMode::Plan {
-            bail!("用户从命令行或可信设置锁定了 plan 模式，工具不能解除")
-        }
         let parsed: ExitPlanInput = serde_json::from_value(input)?;
         validate_plan(&parsed.plan)?;
         self.save_plan(context, &parsed.plan)?;
@@ -168,7 +165,7 @@ impl Tool for ExitPlanModeTool {
         }
         let changed = context.permissions.exit_plan_mode()?;
         Ok(ToolOutput::success(if changed {
-            "Root user approved the saved plan. Exited plan mode and restored the user's original permission mode."
+            "Root user approved the saved plan. Exited plan mode and restored the permission mode used before planning."
         } else {
             "Plan approval was recorded, but no session-entered plan mode was active."
         }))
@@ -302,14 +299,8 @@ fn request_plan_approval(context: &ToolContext, plan: &str) -> Result<String> {
     if !context.permissions.interactive || !io::stdin().is_terminal() {
         bail!("ExitPlanMode 需要交互式 root user 或 stream-json control approval")
     }
-    eprintln!("\n--- Saved implementation plan ---\n{plan}\n--- End plan ---");
-    eprint!("Approve this plan and leave plan mode? [y/N]: ");
-    io::stderr().flush()?;
-    let mut answer = String::new();
-    io::stdin()
-        .read_line(&mut answer)
-        .context("读取 plan approval 失败")?;
-    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+    let _waiting = context.begin_user_interaction();
+    if crate::terminal::confirm_plan_dialog(plan)? {
         Ok(plan.to_owned())
     } else {
         bail!("root user rejected the plan; remaining in plan mode")
@@ -446,7 +437,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn user_lock_and_subagent_cannot_bypass_root_approval() {
+    async fn startup_plan_and_subagent_require_root_approval() {
         let temp = tempfile::tempdir().unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let registry = ToolRegistry::with_extensions(
@@ -455,27 +446,47 @@ mod tests {
         )
         .unwrap();
 
-        let locked = ToolContext::new(
+        let initial_plan = ToolContext::new(
             temp.path().to_owned(),
             PermissionManager::new(PermissionMode::Plan, false, vec![], vec![]),
         );
         registry
             .execute(
-                &locked,
+                &initial_plan,
                 "ToolSearch",
                 json!({"query":"select:EnterPlanMode,ExitPlanMode"}),
             )
             .await;
+        let unapproved = registry
+            .execute(
+                &initial_plan,
+                "ExitPlanMode",
+                json!({"plan":"initial plan"}),
+            )
+            .await;
+        assert!(unapproved.is_error);
+        assert_eq!(
+            initial_plan.permissions.effective_mode(),
+            PermissionMode::Plan
+        );
         let observed = Arc::clone(&calls);
-        locked.set_user_interaction_handler(Some(Arc::new(move |_| {
+        initial_plan.set_user_interaction_handler(Some(Arc::new(move |_| {
             observed.fetch_add(1, Ordering::SeqCst);
             Ok(json!({"approved":true}))
         })));
-        let denied = registry
-            .execute(&locked, "ExitPlanMode", json!({"plan":"locked plan"}))
+        let approved = registry
+            .execute(
+                &initial_plan,
+                "ExitPlanMode",
+                json!({"plan":"initial_plan plan"}),
+            )
             .await;
-        assert!(denied.is_error);
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!approved.is_error, "{}", approved.content);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            initial_plan.permissions.effective_mode(),
+            PermissionMode::Default
+        );
 
         let root = ToolContext::new(
             temp.path().to_owned(),

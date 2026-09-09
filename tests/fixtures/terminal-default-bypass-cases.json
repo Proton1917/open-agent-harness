@@ -1,0 +1,70 @@
+[
+  {
+    "name": "trusted-default-bypass-startup-and-cycle",
+    "steps": [
+      {
+        "expect": {
+          "reference": "custom API key"
+        }
+      },
+      {
+        "send": {
+          "reference": "\u001b[A\r"
+        }
+      },
+      {
+        "expect": {
+          "both": "bypass permissions on"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b[Z"
+        },
+        "expect": {
+          "candidate": "default mode",
+          "reference": "? for shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b[Z"
+        },
+        "expect": {
+          "candidate": "accept edits mode",
+          "reference": "accept edits on"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b[Z"
+        },
+        "expect": {
+          "candidate": "plan mode",
+          "reference": "plan mode on"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b[Z"
+        },
+        "expect": {
+          "candidate": "bypass permissions mode",
+          "reference": "bypass permissions on"
+        }
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        },
+        "pause_ms": 100
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        }
+      }
+    ],
+    "exit": true
+  }
+]

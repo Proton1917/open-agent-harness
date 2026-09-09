@@ -774,6 +774,144 @@ fn optional_bypass_starts_normal_then_runs_a_tool_without_confirmation() {
 }
 
 #[test]
+fn a_startup_plan_mode_can_be_changed_by_the_root_terminal() {
+    let _serial = serial_terminal_test();
+    for key in [b"\x1b[Z".as_slice(), b"\x1b[27;2u".as_slice()] {
+        let (mut child, mut terminal) =
+            spawn_terminal_with_args(&[], &["--permission-mode", "plan"]);
+        read_until(&mut terminal, "plan on", Duration::from_secs(5));
+        wait_for_raw_mode(&terminal, Duration::from_secs(2));
+        terminal.write_all(key).unwrap();
+        read_until(&mut terminal, "default mode", Duration::from_secs(3));
+        terminal.write_all(b"/status\r").unwrap();
+        let status = read_command_ready(&mut terminal, "permission: default");
+        assert!(!status.contains("Mode unchanged"), "{status}");
+        exit_with_slash(&mut child, &mut terminal);
+    }
+}
+
+#[test]
+fn plan_approval_owns_the_terminal_and_restores_the_entry_mode() {
+    let _serial = serial_terminal_test();
+    for (answer, approved, interrupted) in [
+        (b"y".as_slice(), true, false),
+        (b"n".as_slice(), false, false),
+        (b"\x1b".as_slice(), false, false),
+        (b"\x03".as_slice(), false, true),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let plan = format!("{}END_OF_PLAN", "检查边界并修复，再验证结果。\n".repeat(70));
+        let server = thread::spawn(move || {
+            let responses = [
+                named_tool_stream(
+                    "plan-discovery",
+                    "ToolSearch",
+                    serde_json::json!({"query":"select:EnterPlanMode,ExitPlanMode"}),
+                ),
+                named_tool_stream("plan-enter", "EnterPlanMode", serde_json::json!({})),
+                named_tool_stream(
+                    "plan-exit",
+                    "ExitPlanMode",
+                    serde_json::json!({"plan":plan}),
+                ),
+                text_stream("PLAN_DIALOG_DONE"),
+            ];
+            for (index, response) in responses.into_iter().enumerate() {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(error) => panic!("plan mock request did not arrive: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                let request = read_request(&mut stream);
+                if index == 3 {
+                    let body: serde_json::Value =
+                        serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+                    let expected = if approved {
+                        "Mode: accept-edits."
+                    } else {
+                        "Mode: plan."
+                    };
+                    assert!(
+                        body["system"].to_string().contains(expected),
+                        "{expected} was not applied"
+                    );
+                }
+                write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}", response.len()).unwrap();
+            }
+        });
+        let (mut child, mut terminal) = spawn_terminal_in(
+            &[
+                &format!("HOME={}", home.path().display()),
+                &format!("HARNESS_BASE_URL=http://{address}"),
+            ],
+            &[
+                "--settings",
+                r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+            ],
+            false,
+            Some(workspace.path()),
+        );
+        read_until(
+            &mut terminal,
+            "bypass permissions on",
+            Duration::from_secs(5),
+        );
+        wait_for_raw_mode(&terminal, Duration::from_secs(2));
+        for expected in ["default mode", "accept edits mode"] {
+            terminal.write_all(b"\x1b[Z").unwrap();
+            read_until(&mut terminal, expected, Duration::from_secs(3));
+        }
+        terminal
+            .write_all(b"prepare the implementation plan\r")
+            .unwrap();
+        let preview = read_until(&mut terminal, "y approve", Duration::from_secs(8));
+        assert!(preview.contains("Review implementation plan"), "{preview}");
+        assert_no_bare_line_feeds(preview.as_bytes());
+        set_terminal_size(&terminal, 50, 14);
+        read_until(&mut terminal, "y approve", Duration::from_secs(3));
+        terminal.write_all(b"\x1b[F").unwrap();
+        read_until(&mut terminal, "END_OF_PLAN", Duration::from_secs(3));
+        terminal.write_all(answer).unwrap();
+        if interrupted {
+            read_until(&mut terminal, "Interrupted", Duration::from_secs(5));
+            wait_for_raw_mode(&terminal, Duration::from_secs(2));
+            read_available(&mut terminal, Duration::from_millis(150));
+            terminal
+                .write_all(b"continue after the interrupted plan review\r")
+                .unwrap();
+        }
+        read_until(&mut terminal, "PLAN_DIALOG_DONE", Duration::from_secs(5));
+        wait_for_raw_mode(&terminal, Duration::from_secs(2));
+        read_available(&mut terminal, Duration::from_millis(150));
+        terminal.write_all(b"/status\r").unwrap();
+        read_until(
+            &mut terminal,
+            if approved {
+                "permission: acceptEdits"
+            } else {
+                "permission: plan"
+            },
+            Duration::from_secs(3),
+        );
+        exit_with_slash(&mut child, &mut terminal);
+        server.join().unwrap();
+    }
+}
+
+#[test]
 fn terminal_panel_is_explicit_and_restores_the_live_composer() {
     let _serial = serial_terminal_test();
     let programs = tempfile::tempdir().unwrap();
@@ -2744,12 +2882,16 @@ fn tool_use_stream() -> String {
 }
 
 fn single_tool_stream(id: &str, command: &str) -> String {
+    named_tool_stream(id, "Bash", serde_json::json!({"command": command}))
+}
+
+fn named_tool_stream(id: &str, name: &str, input: serde_json::Value) -> String {
     [
         serde_json::json!({"type":"message_start","message":{
             "type":"message","role":"assistant","id":format!("message-{id}"),"content":[],"usage":{}
         }}),
-        serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":id,"name":"Bash","input":{}}}),
-        serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":serde_json::json!({"command":command}).to_string()}}),
+        serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":id,"name":name,"input":{}}}),
+        serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":input.to_string()}}),
         serde_json::json!({"type":"content_block_stop","index":0}),
         serde_json::json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{}}),
         serde_json::json!({"type":"message_stop"}),

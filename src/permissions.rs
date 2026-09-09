@@ -117,12 +117,37 @@ pub struct PermissionManager {
     allow: Vec<String>,
     deny: Vec<String>,
     session_grants: Arc<RwLock<Vec<SessionGrant>>>,
-    session_mode: Arc<RwLock<Option<PermissionMode>>>,
+    session_mode: Arc<RwLock<SessionPermissionState>>,
     workspace_deny: Arc<RwLock<Vec<String>>>,
     prompt_handler: Arc<RwLock<Option<PermissionPromptHandler>>>,
     interaction_wait_observer: Arc<RwLock<Option<InteractionWaitObserver>>>,
     user_rules: Arc<RwLock<UserPermissionRules>>,
     recent_prompts: Arc<RwLock<VecDeque<RecentPermissionPrompt>>>,
+}
+
+#[derive(Default)]
+struct SessionPermissionState {
+    mode: Option<PermissionMode>,
+    pre_plan_mode: Option<PermissionMode>,
+}
+
+impl SessionPermissionState {
+    fn current(&self, initial: PermissionMode) -> PermissionMode {
+        self.mode.unwrap_or(initial)
+    }
+
+    fn transition(&mut self, initial: PermissionMode, next: PermissionMode) {
+        let current = self.current(initial);
+        if current == next {
+            return;
+        }
+        self.pre_plan_mode = if next == PermissionMode::Plan {
+            Some(current)
+        } else {
+            None
+        };
+        self.mode = Some(next);
+    }
 }
 
 impl fmt::Debug for PermissionManager {
@@ -203,7 +228,7 @@ impl PermissionManager {
             allow,
             deny,
             session_grants: Arc::new(RwLock::new(Vec::new())),
-            session_mode: Arc::new(RwLock::new(None)),
+            session_mode: Arc::new(RwLock::new(SessionPermissionState::default())),
             workspace_deny: Arc::new(RwLock::new(Vec::new())),
             prompt_handler: Arc::new(RwLock::new(None)),
             interaction_wait_observer: Arc::new(RwLock::new(None)),
@@ -329,7 +354,10 @@ impl PermissionManager {
         }
         let mut fork = self.fork_for_context();
         fork.mode = mode;
-        fork.session_mode = Arc::new(RwLock::new(Some(mode)));
+        fork.session_mode = Arc::new(RwLock::new(SessionPermissionState {
+            mode: Some(mode),
+            pre_plan_mode: None,
+        }));
         Ok(fork)
     }
 
@@ -363,25 +391,22 @@ impl PermissionManager {
         self.session_mode
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .unwrap_or(self.mode)
+            .current(self.mode)
     }
 
     pub fn set_session_mode(&self, next: PermissionMode) -> Result<bool> {
-        if self.mode == PermissionMode::Plan && next != PermissionMode::Plan {
-            bail!("用户从命令行或可信设置锁定了 plan 模式，交互快捷键不能解除")
-        }
         let mut mode = self
             .session_mode
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let current = mode.unwrap_or(self.mode);
+        let current = mode.current(self.mode);
         if current == PermissionMode::Plan && next != PermissionMode::Plan {
             bail!("必须通过 ExitPlanMode 展示计划并获得用户批准后才能退出 plan 模式")
         }
         if current == next {
             return Ok(false);
         }
-        *mode = Some(next);
+        mode.transition(self.mode, next);
         Ok(true)
     }
 
@@ -390,22 +415,18 @@ impl PermissionManager {
             .session_mode
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if mode.unwrap_or(self.mode) == PermissionMode::Plan {
+        if mode.current(self.mode) == PermissionMode::Plan {
             return false;
         }
-        *mode = Some(PermissionMode::Plan);
+        mode.transition(self.mode, PermissionMode::Plan);
         true
     }
 
-    /// An explicit action in the root terminal can leave a session Plan mode.
+    /// A root user's terminal action may change even a startup Plan mode.
     /// Model/control callers must use the guarded transition above instead.
-    /// A startup Plan lock remains authoritative for every caller.
     pub fn set_terminal_user_mode(&self, next: PermissionMode) -> Result<PermissionMode> {
         if !self.interactive {
             bail!("permission mode shortcut requires the interactive root terminal")
-        }
-        if self.mode == PermissionMode::Plan && next != PermissionMode::Plan {
-            bail!("plan mode is locked by startup configuration")
         }
         let ordinary_mode = matches!(
             next,
@@ -418,11 +439,12 @@ impl PermissionManager {
                 "bypass mode requires an explicit startup mode or --allow-dangerously-skip-permissions"
             )
         }
-        *self
+        let mut mode = self
             .session_mode
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(next);
-        Ok(self.effective_mode())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        mode.transition(self.mode, next);
+        Ok(mode.current(self.mode))
     }
 
     pub fn next_terminal_mode(&self) -> PermissionMode {
@@ -438,15 +460,22 @@ impl PermissionManager {
         }
     }
 
+    /// Apply an exit after the root-user approval flow has completed.
     pub fn exit_plan_mode(&self) -> Result<bool> {
-        if self.mode == PermissionMode::Plan {
-            bail!("用户从命令行或可信设置锁定了 plan 模式，工具不能解除")
-        }
         let mut mode = self
             .session_mode
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(mode.take() == Some(PermissionMode::Plan))
+        if mode.current(self.mode) != PermissionMode::Plan {
+            return Ok(false);
+        }
+        let restore = mode
+            .pre_plan_mode
+            .take()
+            .filter(|mode| *mode != PermissionMode::Plan)
+            .unwrap_or(PermissionMode::Default);
+        mode.transition(self.mode, restore);
+        Ok(true)
     }
 
     pub fn decide(
@@ -3314,10 +3343,68 @@ mod tests {
     }
 
     #[test]
-    fn session_plan_mode_cannot_override_a_user_lock() {
-        let locked = PermissionManager::new(PermissionMode::Plan, false, vec![], vec![]);
-        assert!(!locked.enter_plan_mode());
-        assert!(locked.exit_plan_mode().is_err());
+    fn plan_exit_restores_the_entry_mode_and_repeated_transitions_keep_it() {
+        for initial in [PermissionMode::Default, PermissionMode::BypassPermissions] {
+            for selected in [
+                PermissionMode::Default,
+                PermissionMode::AcceptEdits,
+                PermissionMode::BypassPermissions,
+                PermissionMode::DontAsk,
+            ] {
+                for entry in 0..3 {
+                    let manager = PermissionManager::new(initial, true, vec![], vec![])
+                        .with_terminal_bypass(true);
+                    manager.set_session_mode(selected).unwrap();
+                    let observer = manager.fork_for_context();
+                    match entry {
+                        0 => {
+                            assert!(manager.enter_plan_mode());
+                        }
+                        1 => {
+                            manager.set_session_mode(PermissionMode::Plan).unwrap();
+                        }
+                        _ => {
+                            manager
+                                .set_terminal_user_mode(PermissionMode::Plan)
+                                .unwrap();
+                        }
+                    }
+                    assert!(!manager.enter_plan_mode());
+                    assert!(!manager.set_session_mode(PermissionMode::Plan).unwrap());
+                    assert_eq!(observer.effective_mode(), PermissionMode::Plan);
+                    assert!(manager.exit_plan_mode().unwrap());
+                    assert_eq!(observer.effective_mode(), selected);
+                    assert!(!manager.exit_plan_mode().unwrap());
+                    assert_eq!(manager.effective_mode(), selected);
+                    manager.enter_plan_mode();
+                    manager
+                        .set_terminal_user_mode(PermissionMode::Default)
+                        .unwrap();
+                    manager.enter_plan_mode();
+                    manager.exit_plan_mode().unwrap();
+                    assert_eq!(manager.effective_mode(), PermissionMode::Default);
+                }
+            }
+        }
+        let initial_plan = PermissionManager::new(PermissionMode::Plan, true, vec![], vec![]);
+        assert!(
+            initial_plan
+                .set_session_mode(PermissionMode::Default)
+                .is_err()
+        );
+        assert!(initial_plan.exit_plan_mode().unwrap());
+        assert_eq!(initial_plan.effective_mode(), PermissionMode::Default);
+    }
+
+    #[test]
+    fn plan_mode_requires_an_explicit_exit() {
+        let initial_plan = PermissionManager::new(PermissionMode::Plan, false, vec![], vec![]);
+        assert!(!initial_plan.enter_plan_mode());
+        assert!(
+            initial_plan
+                .set_session_mode(PermissionMode::Default)
+                .is_err()
+        );
         assert_eq!(
             PermissionManager::new(
                 PermissionMode::Plan,
@@ -3365,13 +3452,13 @@ mod tests {
                 .set_terminal_user_mode(PermissionMode::BypassPermissions)
                 .is_err()
         );
-        let locked = PermissionManager::new(PermissionMode::Plan, true, vec![], vec![]);
-        assert!(
-            locked
+        let initial_plan = PermissionManager::new(PermissionMode::Plan, true, vec![], vec![]);
+        assert_eq!(
+            initial_plan
                 .set_terminal_user_mode(PermissionMode::Default)
-                .is_err()
+                .unwrap(),
+            PermissionMode::Default
         );
-        assert_eq!(locked.effective_mode(), PermissionMode::Plan);
     }
 
     #[test]
@@ -3428,14 +3515,14 @@ mod tests {
                 expected
             );
         }
-        let locked = PermissionManager::new(PermissionMode::Plan, true, vec![], vec![])
+        let initial_plan = PermissionManager::new(PermissionMode::Plan, true, vec![], vec![])
             .with_terminal_bypass(true);
-        assert!(
-            locked
-                .set_terminal_user_mode(locked.next_terminal_mode())
-                .is_err()
+        assert_eq!(
+            initial_plan
+                .set_terminal_user_mode(initial_plan.next_terminal_mode())
+                .unwrap(),
+            PermissionMode::BypassPermissions
         );
-        assert_eq!(locked.effective_mode(), PermissionMode::Plan);
     }
 
     #[test]

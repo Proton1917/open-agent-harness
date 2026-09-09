@@ -4132,10 +4132,7 @@ fn show_keyboard_shortcuts() -> Result<()> {
             "Shift-Tab",
             "Cycle permissions, including bypass when authorized at startup",
         ),
-        (
-            "Shift-Esc",
-            "Return to default permissions unless startup locked",
-        ),
+        ("Shift-Esc", "Return to default permissions"),
         ("Esc Esc", "Open rewind from an empty prompt"),
         (
             "Ctrl-C",
@@ -5075,7 +5072,6 @@ impl InputEditor {
     pub fn read(
         &mut self,
         initial_mode: PermissionMode,
-        mode_locked: bool,
         context: InputReadContext<'_>,
         actions: InputReadActions<'_>,
     ) -> Result<Option<PromptRead>> {
@@ -6552,20 +6548,13 @@ impl InputEditor {
                             code: KeyCode::Tab,
                             modifiers: KeyModifiers::SHIFT,
                             ..
-                        } => {
-                            if mode_locked {
-                                hint =
-                                    format!("{} mode is locked for this session", mode_label(mode));
-                            } else {
-                                match cycle_permission_mode() {
-                                    Ok(actual) => {
-                                        mode = actual;
-                                        hint = format!("{} mode", mode_label(mode));
-                                    }
-                                    Err(error) => hint = format!("Mode unchanged: {error:#}"),
-                                }
+                        } => match cycle_permission_mode() {
+                            Ok(actual) => {
+                                mode = actual;
+                                hint = format!("{} mode", mode_label(mode));
                             }
-                        }
+                            Err(error) => hint = format!("Mode unchanged: {error:#}"),
+                        },
                         KeyEvent {
                             code: KeyCode::Char('j'),
                             modifiers: KeyModifiers::CONTROL,
@@ -8522,6 +8511,123 @@ pub(crate) fn run_question_terminal_modal<T>(action: impl FnOnce() -> Result<T>)
     let _fullscreen = ActiveFullscreenSuspendGuard::acquire()?;
     let _alternate = AlternateScreenGuard::enter()?;
     action()
+}
+
+pub(crate) fn confirm_plan_dialog(plan: &str) -> Result<bool> {
+    if plan.len() > 256 * 1024 {
+        anyhow::bail!("plan preview exceeds its byte limit")
+    }
+    run_question_terminal_modal(|| {
+        let mut top = 0usize;
+        let mut document = Vec::<PermissionPromptLine>::new();
+        let mut document_width = 0usize;
+        loop {
+            let (columns, rows) = terminal::size().unwrap_or((80, 24));
+            let width = usize::from(columns).clamp(4, 1000).saturating_sub(1);
+            let viewport = usize::from(rows).clamp(5, 256).saturating_sub(4);
+            if document_width != width {
+                document.clear();
+                push_permission_wrapped(
+                    &mut document,
+                    plan,
+                    "",
+                    "",
+                    width,
+                    PermissionPromptLineKind::Value,
+                );
+                document_width = width;
+            }
+            top = top.min(document.len().saturating_sub(viewport));
+            let mut frame = Vec::new();
+            if synchronized_output_supported() {
+                frame.extend_from_slice(SYNC_OUTPUT_START);
+            }
+            queue!(
+                frame,
+                cursor::MoveTo(0, 0),
+                Clear(ClearType::All),
+                SetForegroundColor(Color::Blue),
+                Print(visible_line("Review implementation plan", width)),
+                ResetColor,
+                Print(RAW_LINE_END)
+            )?;
+            for line in document.iter().skip(top).take(viewport) {
+                queue!(
+                    frame,
+                    Print(visible_line(&line.text, width)),
+                    Print(RAW_LINE_END)
+                )?;
+            }
+            let status = format!(
+                "Lines {}-{}/{} · ↑↓ / PgUp/PgDn scroll",
+                top + 1,
+                (top + viewport).min(document.len()),
+                document.len()
+            );
+            queue!(
+                frame,
+                Print(visible_line(&status, width)),
+                Print(RAW_LINE_END),
+                Print(visible_line(
+                    "y approve · n/Enter/Esc reject · Ctrl-C interrupt",
+                    width
+                ))
+            )?;
+            if synchronized_output_supported() {
+                frame.extend_from_slice(SYNC_OUTPUT_END);
+            }
+            let mut out = io::stdout().lock();
+            out.write_all(&frame)?;
+            out.flush()?;
+            drop(out);
+            match event::read()? {
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    match key {
+                        KeyEvent {
+                            code: KeyCode::Char('c'),
+                            modifiers: KeyModifiers::CONTROL,
+                            ..
+                        } => return Err(crate::control::ControlInterrupted.into()),
+                        KeyEvent {
+                            code: KeyCode::Char('y' | 'Y'),
+                            modifiers: KeyModifiers::NONE | KeyModifiers::SHIFT,
+                            ..
+                        } => return Ok(true),
+                        KeyEvent {
+                            code: KeyCode::Char('n' | 'N') | KeyCode::Esc | KeyCode::Enter,
+                            ..
+                        } => return Ok(false),
+                        KeyEvent {
+                            code: KeyCode::Up, ..
+                        } => top = top.saturating_sub(1),
+                        KeyEvent {
+                            code: KeyCode::Down,
+                            ..
+                        } => top = top.saturating_add(1),
+                        KeyEvent {
+                            code: KeyCode::PageUp,
+                            ..
+                        } => top = top.saturating_sub(viewport),
+                        KeyEvent {
+                            code: KeyCode::PageDown,
+                            ..
+                        } => top = top.saturating_add(viewport),
+                        KeyEvent {
+                            code: KeyCode::Home,
+                            ..
+                        } => top = 0,
+                        KeyEvent {
+                            code: KeyCode::End, ..
+                        } => top = document.len().saturating_sub(viewport),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
 }
 
 fn compact_display_path(path: &Path, width: usize) -> String {

@@ -965,10 +965,6 @@ impl QueryEngine {
         self.tool_context.permissions.set_session_mode(mode)
     }
 
-    pub fn permission_mode_locked(&self) -> bool {
-        self.tool_context.permissions.mode == PermissionMode::Plan
-    }
-
     async fn run_turn_inner(&mut self, mut content: Value) -> Result<TurnResult> {
         let external_file_context = self.tool_context.poll_external_file_changes().await?;
         self.tool_context

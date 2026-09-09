@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Restored selectable bypass permissions after explicit startup authorization: sessions started in bypass can cycle away and back, and `--allow-dangerously-skip-permissions` makes the option available without enabling it immediately. The backend owns the mode cycle; explicit deny/ask rules, startup Plan locks, and root-terminal boundaries remain enforced. Added CLI alias, actual tool-execution PTY coverage, and a reference comparison for the authorized cycle.
+- Treat startup Plan as a user-changeable initial mode, retain the mode used immediately before planning, and restore it after root-user approval. Repeated Plan entries preserve that return mode; a rejected or interrupted review keeps Plan active. The bounded, scrollable approval dialog owns the raw terminal reader and handles approve/reject/interrupt without stealing composer input. Trusted default-mode settings retain explicit CLI override precedence.
+
+- Restored selectable bypass permissions after explicit startup authorization: sessions started in bypass can cycle away and back, and `--allow-dangerously-skip-permissions` makes the option available without enabling it immediately. The backend owns the mode cycle; explicit deny/ask rules and root-terminal boundaries remain enforced. Added CLI alias, actual tool-execution PTY coverage, and a reference comparison for the authorized cycle.
 
 - Made advertised terminal interactions executable: shortcut help, timed double-Escape rewind, double interrupt/EOF exit, immediate user permission-mode transitions, and expanded retained tool output in both active and idle transcript viewers. Tool-display caches are bounded.
 - Fixed AskUserQuestion custom answers with a bounded editable picker, explicit multi-select submission, quoted answer serialization, and cancel/continue coverage. Corrected `/diff` to show forward changes while keeping rewind previews in the restoration direction.

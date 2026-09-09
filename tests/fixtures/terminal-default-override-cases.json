@@ -1,0 +1,34 @@
+[
+  {
+    "name": "explicit-normal-mode-overrides-trusted-bypass-default",
+    "steps": [
+      {
+        "expect": {
+          "reference": "custom API key"
+        }
+      },
+      {
+        "send": {
+          "reference": "\u001b[A\r"
+        }
+      },
+      {
+        "expect": {
+          "both": "? for shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        },
+        "pause_ms": 100
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        }
+      }
+    ],
+    "exit": true
+  }
+]

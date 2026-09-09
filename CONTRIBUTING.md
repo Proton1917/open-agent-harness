@@ -185,6 +185,8 @@ OAH_DIFFERENTIAL_SPEC="$HOME/.open-agent-harness/testing/terminal-reference.json
 
 `tests/fixtures/terminal-bypass-cases.json` 另含显式授权后的 bypass 循环与实际执行场景，可作为外部 JSON 的 `cases`。双方适配器应加入 `--allow-dangerously-skip-permissions`，从普通模式开始，并移除工具预授权规则，让用例验证确实由模式切换放行。只在隔离测试配置中处理参考 CLI 的首次提示。
 
+启动偏好另有 `terminal-default-bypass-cases.json`、`terminal-default-override-cases.json` 和 `terminal-startup-plan-cases.json`：双方使用可信 `permissions.defaultMode=bypassPermissions`，后两组分别显式选择普通模式和 plan。实际工具式 plan 审批的批准、拒绝、中断、滚动和退出模式恢复由原生 PTY/API 请求断言覆盖。
+
 ## Pull Request 检查表
 
 - [ ] Harness 核心与主体可执行程序仍以 Rust 实现；辅助工具透明、范围明确且理由充分。

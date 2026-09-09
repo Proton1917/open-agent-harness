@@ -1539,7 +1539,6 @@ async fn run(
                         let public_status_shared = Arc::new(Mutex::new(public_status));
                         let mut scheduled_prompt = || command_context.take_scheduled_prompt();
                         let initial_mode = engine.permission_mode();
-                        let mode_locked = engine.permission_mode_locked();
                         let transcript_snapshot = transcript_lines(&engine.messages);
                         let rewind_message_snapshot = engine.messages.clone();
                         let model_status = Arc::clone(&public_status_shared);
@@ -1736,7 +1735,6 @@ async fn run(
                         };
                         let read = editor.read(
                                 initial_mode,
-                                mode_locked,
                                 InputReadContext {
                                     commands: &slash_commands,
                                     files: &file_suggestions,
