@@ -1919,6 +1919,15 @@ impl ToolContext {
         self.set_terminal_permission_mode(self.permissions.next_terminal_mode())
     }
 
+    /// Only an explicit root conversation rewind may restore local mode metadata.
+    pub fn restore_rewind_permission_mode(
+        &self,
+        mode: PermissionMode,
+        plan_return: Option<PermissionMode>,
+    ) -> bool {
+        self.agent_depth == 0 && self.permissions.restore_recorded_mode(mode, plan_return)
+    }
+
     pub fn set_skill_sources(&self, sources: Vec<SkillSource>) -> Result<()> {
         for source in &sources {
             source.validate()?;

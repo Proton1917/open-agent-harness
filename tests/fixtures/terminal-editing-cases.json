@@ -1,0 +1,511 @@
+[
+  {
+    "name": "draft-escape-keeps-first-and-clears-second",
+    "steps": [
+      {
+        "expect": {
+          "reference": "custom API key"
+        }
+      },
+      {
+        "send": {
+          "reference": "\u001b[A\r"
+        }
+      },
+      {
+        "expect": {
+          "both": "? for shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "draft retention fixture"
+        },
+        "expect": {
+          "both": "draft retention fixture"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b"
+        },
+        "pause_ms": 200
+      },
+      {
+        "expect": {
+          "both": "draft retention fixture"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b"
+        },
+        "pause_ms": 200
+      },
+      {
+        "expect": {
+          "candidate": "Input cleared",
+          "reference": "? for shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        },
+        "pause_ms": 100
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        }
+      }
+    ],
+    "exit": true
+  },
+  {
+    "name": "custom-answer-cursor-editing",
+    "responses": [
+      [
+        {
+          "type": "tool_use",
+          "id": "cursor-question",
+          "name": "AskUserQuestion",
+          "input": {
+            "questions": [
+              {
+                "question": "Which answer should be used?",
+                "header": "Answer",
+                "options": [
+                  {
+                    "label": "Alpha",
+                    "description": "First option"
+                  },
+                  {
+                    "label": "Beta",
+                    "description": "Second option"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      [
+        {
+          "type": "text",
+          "text": "CURSOR_ANSWER_DONE"
+        }
+      ]
+    ],
+    "steps": [
+      {
+        "expect": {
+          "reference": "custom API key"
+        }
+      },
+      {
+        "send": {
+          "reference": "\u001b[A\r"
+        }
+      },
+      {
+        "expect": {
+          "both": "? for shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "ask for an edited answer\r"
+        },
+        "expect": {
+          "both": "Which answer should be used?"
+        },
+        "pause_ms": 400
+      },
+      {
+        "send": {
+          "both": "3"
+        },
+        "pause_ms": 250
+      },
+      {
+        "send": {
+          "both": "ab界d"
+        },
+        "pause_ms": 250
+      },
+      {
+        "send": {
+          "both": "\u001b[D"
+        },
+        "pause_ms": 120
+      },
+      {
+        "send": {
+          "both": "中"
+        },
+        "pause_ms": 200
+      },
+      {
+        "send": {
+          "both": "\u0001X"
+        },
+        "pause_ms": 200
+      },
+      {
+        "send": {
+          "both": "\u0005\u001b[D"
+        },
+        "pause_ms": 200
+      },
+      {
+        "send": {
+          "both": "\u001b[3~"
+        },
+        "pause_ms": 200,
+        "expected_requests": 1
+      },
+      {
+        "send": {
+          "both": "\r"
+        },
+        "expect": {
+          "both": "CURSOR_ANSWER_DONE"
+        },
+        "pause_ms": 400
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        },
+        "pause_ms": 100
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        }
+      }
+    ],
+    "tool_result_contains": [
+      "Xab中"
+    ],
+    "exit": true
+  },
+  {
+    "name": "question-review-preserves-and-edits-prior-answers",
+    "responses": [
+      [
+        {
+          "type": "tool_use",
+          "id": "review-questions",
+          "name": "AskUserQuestion",
+          "input": {
+            "questions": [
+              {
+                "question": "Choose the first value?",
+                "header": "First",
+                "options": [
+                  {
+                    "label": "Alpha",
+                    "description": "First option"
+                  },
+                  {
+                    "label": "Beta",
+                    "description": "Second option"
+                  }
+                ]
+              },
+              {
+                "question": "Choose the second value?",
+                "header": "Second",
+                "options": [
+                  {
+                    "label": "Gamma",
+                    "description": "First option"
+                  },
+                  {
+                    "label": "Delta",
+                    "description": "Second option"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      [
+        {
+          "type": "text",
+          "text": "REVIEW_ANSWERS_DONE"
+        }
+      ]
+    ],
+    "steps": [
+      {
+        "expect": {
+          "reference": "custom API key"
+        }
+      },
+      {
+        "send": {
+          "reference": "\u001b[A\r"
+        }
+      },
+      {
+        "expect": {
+          "both": "? for shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "ask two questions\r"
+        },
+        "expect": {
+          "both": "Choose the first value?"
+        },
+        "pause_ms": 400
+      },
+      {
+        "send": {
+          "both": "\r"
+        },
+        "expect": {
+          "both": "Choose the second value?"
+        },
+        "pause_ms": 200
+      },
+      {
+        "send": {
+          "both": "\u001b[Z"
+        },
+        "pause_ms": 200
+      },
+      {
+        "expect": {
+          "both": "Choose the first value?"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b[B"
+        },
+        "pause_ms": 150
+      },
+      {
+        "send": {
+          "both": "\r"
+        },
+        "expect": {
+          "both": "Choose the second value?"
+        },
+        "pause_ms": 200
+      },
+      {
+        "send": {
+          "both": "\r"
+        },
+        "expect": {
+          "both": "Review"
+        },
+        "pause_ms": 200,
+        "expected_requests": 1
+      },
+      {
+        "send": {
+          "both": "\u001b[Z"
+        },
+        "pause_ms": 200
+      },
+      {
+        "expect": {
+          "both": "Choose the second value?"
+        }
+      },
+      {
+        "send": {
+          "both": "\u001b[B"
+        },
+        "pause_ms": 150
+      },
+      {
+        "send": {
+          "both": "\r"
+        },
+        "expect": {
+          "both": "Review"
+        },
+        "pause_ms": 200,
+        "expected_requests": 1
+      },
+      {
+        "send": {
+          "both": "\r"
+        },
+        "expect": {
+          "both": "REVIEW_ANSWERS_DONE"
+        },
+        "pause_ms": 400
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        },
+        "pause_ms": 100
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        }
+      }
+    ],
+    "tool_result_contains": [
+      "Beta",
+      "Delta"
+    ],
+    "exit": true
+  },
+  {
+    "name": "rewind-restores-an-editable-unsent-draft",
+    "responses": [
+      [
+        {
+          "type": "text",
+          "text": "REWIND_OLD_DONE"
+        }
+      ],
+      [
+        {
+          "type": "text",
+          "text": "REWIND_NEW_DONE"
+        }
+      ]
+    ],
+    "steps": [
+      {
+        "expect": {
+          "reference": "custom API key"
+        }
+      },
+      {
+        "send": {
+          "reference": "\u001b[A\r"
+        }
+      },
+      {
+        "expect": {
+          "both": "? for shortcuts"
+        }
+      },
+      {
+        "send": {
+          "both": "rewind fixture\r"
+        },
+        "expect": {
+          "both": "REWIND_OLD_DONE"
+        },
+        "pause_ms": 400
+      },
+      {
+        "send": {
+          "both": "\u001b"
+        },
+        "pause_ms": 100
+      },
+      {
+        "send": {
+          "both": "\u001b"
+        },
+        "expect": {
+          "candidate": "Restore conversation",
+          "reference": "Rewind"
+        },
+        "pause_ms": 200
+      },
+      {
+        "send": {
+          "both": "\r"
+        },
+        "expect": {
+          "candidate": "Rewind cancelled",
+          "reference": "? for shortcuts"
+        },
+        "pause_ms": 200,
+        "expected_requests": 1
+      },
+      {
+        "send": {
+          "both": "\u001b"
+        },
+        "pause_ms": 100
+      },
+      {
+        "send": {
+          "both": "\u001b"
+        },
+        "expect": {
+          "candidate": "(current)",
+          "reference": "(current)"
+        },
+        "pause_ms": 200
+      },
+      {
+        "send": {
+          "both": "\u001b[A"
+        },
+        "pause_ms": 200
+      },
+      {
+        "send": {
+          "both": "\r"
+        },
+        "expect": {
+          "candidate": "Restore scope",
+          "reference": "Restore conversation"
+        },
+        "pause_ms": 200
+      },
+      {
+        "send": {
+          "candidate": "\r",
+          "reference": "\r"
+        },
+        "pause_ms": 300,
+        "expected_requests": 1
+      },
+      {
+        "expect": {
+          "candidate": "Restored message draft",
+          "reference": "rewind fixture"
+        }
+      },
+      {
+        "send": {
+          "both": " edited\r"
+        },
+        "expect": {
+          "both": "REWIND_NEW_DONE"
+        },
+        "pause_ms": 300,
+        "expected_requests": 2
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        },
+        "pause_ms": 100
+      },
+      {
+        "send": {
+          "both": "\u0003"
+        }
+      }
+    ],
+    "last_request_contains": [
+      "rewind fixture edited"
+    ],
+    "last_request_excludes": [
+      "REWIND_OLD_DONE"
+    ],
+    "exit": true
+  }
+]

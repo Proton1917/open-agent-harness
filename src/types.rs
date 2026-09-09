@@ -13,6 +13,15 @@ where
 pub struct Message {
     pub role: Role,
     pub content: Value,
+    /// Local resubmission state. Incoming/outgoing API messages cannot set it.
+    #[serde(skip)]
+    pub local_permission_mode: Option<crate::permissions::PermissionMode>,
+    #[serde(skip)]
+    pub local_plan_return_mode: Option<crate::permissions::PermissionMode>,
+    #[serde(skip)]
+    pub local_prompt: Option<String>,
+    #[serde(skip)]
+    pub local_image_count: Option<usize>,
 }
 
 impl Message {
@@ -20,6 +29,10 @@ impl Message {
         Self {
             role: Role::User,
             content: Value::String(text.into()),
+            local_permission_mode: None,
+            local_plan_return_mode: None,
+            local_prompt: None,
+            local_image_count: None,
         }
     }
 
@@ -27,6 +40,10 @@ impl Message {
         Self {
             role: Role::Assistant,
             content: Value::Array(content),
+            local_permission_mode: None,
+            local_plan_return_mode: None,
+            local_prompt: None,
+            local_image_count: None,
         }
     }
 
@@ -34,6 +51,10 @@ impl Message {
         Self {
             role: Role::User,
             content: Value::Array(results),
+            local_permission_mode: None,
+            local_plan_return_mode: None,
+            local_prompt: None,
+            local_image_count: None,
         }
     }
 }

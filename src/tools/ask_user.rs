@@ -28,7 +28,7 @@ struct QuestionOption {
     label: String,
     description: String,
     #[serde(default, rename = "preview")]
-    _preview: Option<String>,
+    preview: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -246,122 +246,344 @@ fn prompt_interactively(questions: &[Question]) -> Result<Option<HashMap<String,
     run_question_terminal_modal(|| prompt_questions_raw(questions))
 }
 
-fn prompt_questions_raw(questions: &[Question]) -> Result<Option<HashMap<String, String>>> {
-    let mut answers = HashMap::new();
-    for question in questions {
-        let mut focused = 0usize;
-        let mut selected = vec![false; question.options.len() + 1];
-        let focus_count = selected.len() + usize::from(question.multi_select);
-        let mut custom = String::new();
-        let mut hint = String::new();
-        loop {
-            draw_question(question, focused, &selected, &custom, &hint)?;
-            match event::read()? {
-                Event::Key(key)
-                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
-                {
-                    if key.code == KeyCode::Esc
-                        || (key.modifiers.contains(KeyModifiers::CONTROL)
-                            && matches!(key.code, KeyCode::Char('c' | 'd')))
-                    {
-                        return Ok(None);
+#[derive(Default)]
+struct AnswerEditor {
+    text: String,
+    cursor: usize,
+}
+
+impl AnswerEditor {
+    fn previous(&self) -> usize {
+        self.text[..self.cursor]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(index, _)| index)
+    }
+
+    fn next(&self) -> usize {
+        self.cursor
+            + self.text[self.cursor..]
+                .graphemes(true)
+                .next()
+                .map_or(0, str::len)
+    }
+
+    fn snap(&mut self) {
+        self.cursor = self
+            .text
+            .grapheme_indices(true)
+            .find(|(index, _)| *index >= self.cursor)
+            .map_or(self.text.len(), |(index, _)| index);
+    }
+
+    fn insert(&mut self, text: &str) -> bool {
+        if self.text.len().saturating_add(text.len()) > MAX_RESPONSE_BYTES
+            || text.chars().any(char::is_control)
+        {
+            return false;
+        }
+        self.text.insert_str(self.cursor, text);
+        self.cursor += text.len();
+        self.snap();
+        true
+    }
+
+    fn key(&mut self, key: event::KeyEvent) -> Option<bool> {
+        let previous_len = self.text.len();
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Left => self.cursor = self.previous(),
+            KeyCode::Right => self.cursor = self.next(),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.text.len(),
+            KeyCode::Backspace => {
+                let previous = self.previous();
+                self.text.replace_range(previous..self.cursor, "");
+                self.cursor = previous;
+                self.snap();
+            }
+            KeyCode::Delete => {
+                self.text.replace_range(self.cursor..self.next(), "");
+                self.snap();
+            }
+            KeyCode::Char('a') if control => self.cursor = 0,
+            KeyCode::Char('e') if control => self.cursor = self.text.len(),
+            KeyCode::Char('b') if control => self.cursor = self.previous(),
+            KeyCode::Char('f') if control => self.cursor = self.next(),
+            KeyCode::Char('d') if control => {
+                self.text.replace_range(self.cursor..self.next(), "");
+                self.snap();
+            }
+            KeyCode::Char('u') if control => {
+                self.text.replace_range(..self.cursor, "");
+                self.cursor = 0;
+            }
+            KeyCode::Char('k') if control => self.text.truncate(self.cursor),
+            KeyCode::Char('w') if control => {
+                let mut previous = self.cursor;
+                let mut in_word = false;
+                for (index, grapheme) in self.text[..self.cursor].grapheme_indices(true).rev() {
+                    let whitespace = grapheme.chars().all(char::is_whitespace);
+                    if in_word && whitespace {
+                        break;
                     }
-                    let other = focused == question.options.len();
-                    match key.code {
-                        KeyCode::Up | KeyCode::BackTab => {
-                            focused = focused.checked_sub(1).unwrap_or(focus_count - 1);
-                        }
-                        KeyCode::Down | KeyCode::Tab => focused = (focused + 1) % focus_count,
-                        KeyCode::Enter => {
-                            if other && custom.trim().is_empty() {
-                                hint = "请输入自定义答案，Esc 取消".to_owned();
-                                continue;
-                            }
-                            if question.multi_select && focused < selected.len() {
-                                selected[focused] = !selected[focused];
-                                hint = "选择 Submit 提交答案".to_owned();
-                                continue;
-                            } else if !question.multi_select {
-                                selected.fill(false);
-                                selected[focused] = true;
-                            }
-                            match answer_from_selection(question, &selected, &custom) {
-                                Ok(answer) => {
-                                    answers.insert(question.question.clone(), answer);
-                                    break;
-                                }
-                                Err(error) => hint = error.to_string(),
-                            }
-                        }
-                        KeyCode::Backspace if other => {
-                            let last = custom.grapheme_indices(true).next_back().map(|(i, _)| i);
-                            if let Some(index) = last {
-                                custom.truncate(index);
-                            }
-                            if question.multi_select {
-                                selected[focused] = !custom.trim().is_empty();
-                            }
-                        }
-                        KeyCode::Char('u')
-                            if other && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    in_word |= !whitespace;
+                    previous = index;
+                }
+                self.text.replace_range(previous..self.cursor, "");
+                self.cursor = previous;
+                self.snap();
+            }
+            _ => return None,
+        }
+        Some(previous_len != self.text.len())
+    }
+
+    fn window(&self, width: usize) -> (&str, usize) {
+        let width = width.max(1);
+        let mut start = self.cursor;
+        let mut before = 0usize;
+        for (index, grapheme) in self.text[..self.cursor].grapheme_indices(true).rev() {
+            let cells = UnicodeWidthStr::width(grapheme);
+            if before + cells >= width {
+                break;
+            }
+            before += cells;
+            start = index;
+        }
+        let mut end = start;
+        let mut cells = 0usize;
+        for (index, grapheme) in self.text[start..].grapheme_indices(true) {
+            let next = UnicodeWidthStr::width(grapheme);
+            if cells + next > width {
+                break;
+            }
+            cells += next;
+            end = start + index + grapheme.len();
+        }
+        (&self.text[start..end], before)
+    }
+}
+
+struct QuestionDraft {
+    focused: usize,
+    selected: Vec<bool>,
+    custom: AnswerEditor,
+    answer: Option<String>,
+    detail_top: usize,
+    layout_width: usize,
+    detail_height: usize,
+}
+
+impl QuestionDraft {
+    fn new(question: &Question) -> Self {
+        Self {
+            focused: 0,
+            selected: vec![false; question.options.len() + 1],
+            custom: AnswerEditor::default(),
+            answer: None,
+            detail_top: 0,
+            layout_width: 0,
+            detail_height: 0,
+        }
+    }
+
+    fn refresh_multi(&mut self, question: &Question) {
+        if question.multi_select {
+            self.answer = answer_from_selection(question, &self.selected, &self.custom.text).ok();
+        }
+    }
+}
+
+fn prompt_questions_raw(questions: &[Question]) -> Result<Option<HashMap<String, String>>> {
+    let mut drafts = questions.iter().map(QuestionDraft::new).collect::<Vec<_>>();
+    let mut current = 0usize;
+    let review = questions.len() > 1 || questions.iter().any(|question| question.multi_select);
+    let mut review_top = 0usize;
+    let mut hint = String::new();
+    loop {
+        if current == questions.len() {
+            draw_question_review(questions, &drafts, &mut review_top)?;
+        } else {
+            draw_question(
+                &questions[current],
+                &mut drafts[current],
+                &hint,
+                current,
+                questions.len(),
+            )?;
+        }
+        let input = event::read()?;
+        if let Event::Key(key) = input {
+            if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                continue;
+            }
+            let control = key.modifiers.contains(KeyModifiers::CONTROL);
+            if key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('c')) {
+                return Ok(None);
+            }
+            if review && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+                if key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT) {
+                    current = current.saturating_sub(1);
+                } else {
+                    current = (current + 1).min(questions.len());
+                }
+                hint.clear();
+                continue;
+            }
+            if current == questions.len() {
+                match key.code {
+                    KeyCode::Enter => {
+                        if let Some(index) = drafts.iter().position(|draft| draft.answer.is_none())
                         {
-                            custom.clear();
-                            if question.multi_select {
-                                selected[focused] = false;
+                            current = index;
+                            hint = "请先回答此问题".to_owned();
+                        } else {
+                            return Ok(Some(
+                                questions
+                                    .iter()
+                                    .zip(&drafts)
+                                    .map(|(question, draft)| {
+                                        (
+                                            question.question.clone(),
+                                            draft.answer.clone().expect("complete answers"),
+                                        )
+                                    })
+                                    .collect(),
+                            ));
+                        }
+                    }
+                    KeyCode::Char(number @ '1'..='4') => {
+                        let index = number.to_digit(10).unwrap() as usize - 1;
+                        if index < questions.len() {
+                            current = index;
+                        }
+                    }
+                    KeyCode::Left => current = current.saturating_sub(1),
+                    KeyCode::Up => review_top = review_top.saturating_sub(1),
+                    KeyCode::Down => review_top = review_top.saturating_add(1),
+                    KeyCode::PageUp => review_top = review_top.saturating_sub(8),
+                    KeyCode::PageDown => review_top = review_top.saturating_add(8),
+                    _ => {}
+                }
+                continue;
+            }
+            let question = &questions[current];
+            let draft = &mut drafts[current];
+            let other = draft.focused == question.options.len();
+            if control && key.code == KeyCode::Char('d') && !other {
+                return Ok(None);
+            }
+            let editing = if other { draft.custom.key(key) } else { None };
+            if let Some(changed) = editing {
+                if question.multi_select && changed {
+                    draft.selected[question.options.len()] = !draft.custom.text.trim().is_empty();
+                    draft.refresh_multi(question);
+                }
+                hint.clear();
+                continue;
+            }
+            let focus_count = draft.selected.len() + usize::from(question.multi_select);
+            match key.code {
+                KeyCode::Left if questions.len() > 1 => current = current.saturating_sub(1),
+                KeyCode::Right if questions.len() > 1 => {
+                    current = (current + 1).min(questions.len())
+                }
+                KeyCode::Up | KeyCode::BackTab => {
+                    draft.focused = draft.focused.checked_sub(1).unwrap_or(focus_count - 1);
+                    draft.detail_top = 0;
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    draft.focused = (draft.focused + 1) % focus_count;
+                    draft.detail_top = 0;
+                }
+                KeyCode::PageUp => draft.detail_top = draft.detail_top.saturating_sub(8),
+                KeyCode::PageDown => draft.detail_top = draft.detail_top.saturating_add(8),
+                KeyCode::Enter => {
+                    if other && draft.custom.text.trim().is_empty() {
+                        hint = "请输入自定义答案，Esc 取消".to_owned();
+                        continue;
+                    }
+                    if question.multi_select && draft.focused < draft.selected.len() {
+                        draft.selected[draft.focused] = !draft.selected[draft.focused];
+                        draft.refresh_multi(question);
+                        hint = "选择 Submit 提交答案".to_owned();
+                        continue;
+                    }
+                    if !question.multi_select {
+                        draft.selected.fill(false);
+                        draft.selected[draft.focused] = true;
+                    }
+                    match answer_from_selection(question, &draft.selected, &draft.custom.text) {
+                        Ok(answer) => {
+                            draft.answer = Some(answer.clone());
+                            if !review {
+                                return Ok(Some(HashMap::from([(
+                                    question.question.clone(),
+                                    answer,
+                                )])));
                             }
+                            current += 1;
+                            hint.clear();
                         }
-                        KeyCode::Char(' ')
-                            if question.multi_select && focused < question.options.len() =>
-                        {
-                            selected[focused] = !selected[focused]
-                        }
-                        KeyCode::Char(character)
-                            if !key
-                                .modifiers
-                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                        {
-                            if other {
-                                if !character.is_control()
-                                    && custom.len() + character.len_utf8() <= MAX_RESPONSE_BYTES
-                                {
-                                    custom.push(character);
-                                    if question.multi_select {
-                                        selected[focused] = !custom.trim().is_empty();
-                                    }
-                                    hint.clear();
-                                } else {
-                                    hint = "回答长度已达到限制".to_owned();
-                                }
-                            } else if let Some(index) =
-                                character.to_digit(10).and_then(|n| n.checked_sub(1))
-                            {
-                                let index = index as usize;
-                                if index < selected.len() {
-                                    focused = index;
-                                }
-                            }
-                        }
-                        _ => {}
+                        Err(error) => hint = error.to_string(),
                     }
                 }
-                Event::Paste(text) if focused == question.options.len() => {
-                    let text = text.replace(['\r', '\n'], " ");
-                    if !text.chars().any(char::is_control)
-                        && custom.len().saturating_add(text.len()) <= MAX_RESPONSE_BYTES
-                    {
-                        custom.push_str(&text);
-                        if question.multi_select {
-                            selected[focused] = !custom.trim().is_empty();
+                KeyCode::Char(' ')
+                    if question.multi_select && draft.focused < question.options.len() =>
+                {
+                    draft.selected[draft.focused] = !draft.selected[draft.focused];
+                    draft.refresh_multi(question);
+                }
+                KeyCode::Char(character)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    if other {
+                        if draft.custom.insert(&character.to_string()) {
+                            if question.multi_select {
+                                draft.selected[question.options.len()] =
+                                    !draft.custom.text.trim().is_empty();
+                                draft.refresh_multi(question);
+                            }
+                            hint.clear();
+                        } else {
+                            hint = "回答长度已达到限制".to_owned();
                         }
-                    } else {
-                        hint = "粘贴内容无效或超过回答长度限制".to_owned();
+                    } else if let Some(index) = character
+                        .to_digit(10)
+                        .and_then(|number| number.checked_sub(1))
+                    {
+                        let index = index as usize;
+                        if index < focus_count {
+                            draft.focused = index;
+                            draft.detail_top = 0;
+                        }
                     }
                 }
                 _ => {}
             }
+        } else if let Event::Paste(text) = input {
+            if current < questions.len()
+                && drafts[current].focused == questions[current].options.len()
+            {
+                let draft = &mut drafts[current];
+                if draft
+                    .custom
+                    .insert(&text.replace("\r\n", " ").replace(['\r', '\n', '\t'], " "))
+                {
+                    if questions[current].multi_select {
+                        draft.selected[questions[current].options.len()] =
+                            !draft.custom.text.trim().is_empty();
+                        draft.refresh_multi(&questions[current]);
+                    }
+                } else {
+                    hint = "粘贴内容无效或超过回答长度限制".to_owned();
+                }
+            }
         }
     }
-    Ok(Some(answers))
 }
 
 fn answer_from_selection(question: &Question, selected: &[bool], custom: &str) -> Result<String> {
@@ -388,82 +610,178 @@ fn answer_from_selection(question: &Question, selected: &[bool], custom: &str) -
 
 fn draw_question(
     question: &Question,
-    focused: usize,
-    selected: &[bool],
-    custom: &str,
+    draft: &mut QuestionDraft,
     hint: &str,
+    index: usize,
+    total: usize,
 ) -> Result<()> {
     let (columns, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-    let width = usize::from(columns.saturating_sub(1)).max(1);
-    let height = usize::from(rows).max(1);
-    let mut lines = vec![format!("[{}]", display_text(&question.header))];
-    let question_lines = wrap_display_text(&question.question, width);
-    lines.extend(
-        question_lines
-            .into_iter()
-            .take(height.saturating_sub(7).clamp(1, 4)),
-    );
-    let visible = height.saturating_sub(lines.len() + 3).max(1);
-    let start = focused.saturating_sub(visible.saturating_sub(1));
-    let focus_count = selected.len() + usize::from(question.multi_select);
-    for index in (start..focus_count).take(visible) {
-        if index == selected.len() {
-            lines.push(format!(
-                "{} Submit",
-                if index == focused { "❯" } else { " " }
-            ));
-            continue;
-        }
-        let label = question
+    let width = usize::from(columns).clamp(4, 1000).saturating_sub(1);
+    let height = usize::from(rows).clamp(6, 256);
+    let mut lines = vec![format!(
+        "[{}] {}/{} · PgUp/Dn 详情{}",
+        display_text(&question.header),
+        index + 1,
+        total,
+        if total > 1 { " · Tab 切题" } else { "" }
+    )];
+    let focus_count = draft.selected.len() + usize::from(question.multi_select);
+    let visible = focus_count.min(height.saturating_sub(5).max(1));
+    let other = draft.focused == question.options.len();
+    let mut details = wrap_display_text(&question.question, width);
+    if draft.layout_width != width {
+        let option_rows = question
             .options
-            .get(index)
-            .map_or("Other / 自定义", |option| option.label.as_str());
-        let check = if question.multi_select {
-            if selected[index] { "[x] " } else { "[ ] " }
-        } else {
-            ""
-        };
-        lines.push(format!(
-            "{} {}. {check}{}",
-            if index == focused { "❯" } else { " " },
-            index + 1,
-            display_text(label)
-        ));
+            .iter()
+            .map(|option| {
+                1 + wrap_display_text(&option.description, width).len()
+                    + option.preview.as_ref().map_or(0, |preview| {
+                        1 + preview
+                            .lines()
+                            .map(|line| wrap_literal_text(&line.replace('\t', "    "), width).len())
+                            .sum::<usize>()
+                    })
+            })
+            .max()
+            .unwrap_or(0);
+        draft.detail_height = details.len().saturating_add(option_rows);
+        draft.layout_width = width;
     }
-    if focused == question.options.len() {
-        let tail = wrap_display_text(custom, width.saturating_sub(2).max(1))
-            .pop()
-            .unwrap_or_default();
-        lines.push(format!("> {tail}"));
-    } else if let Some(option) = question.options.get(focused) {
-        lines.push(display_text(&option.description));
-    }
-    lines.push(if hint.is_empty() {
-        if question.multi_select {
-            "↑↓ · Space 多选 · Enter 提交 · Esc 取消"
-        } else {
-            "↑↓ · Enter 提交 · Esc 取消"
+    let body_rows = draft
+        .detail_height
+        .min(height.saturating_sub(visible + 3).max(1));
+    if let Some(option) = question.options.get(draft.focused) {
+        details.push(String::new());
+        details.extend(wrap_display_text(&option.description, width));
+        if let Some(preview) = &option.preview {
+            details.push("Preview:".to_owned());
+            for logical in preview.lines() {
+                details.extend(wrap_literal_text(&logical.replace('\t', "    "), width));
+            }
         }
-        .to_owned()
+    }
+    draft.detail_top = draft
+        .detail_top
+        .min(details.len().saturating_sub(body_rows));
+    lines.extend(details.into_iter().skip(draft.detail_top).take(body_rows));
+    lines.resize(1 + body_rows, String::new());
+    let start = draft.focused.saturating_sub(visible.saturating_sub(1));
+    for choice in (start..focus_count).take(visible) {
+        let marker = if choice == draft.focused { "❯" } else { " " };
+        if choice == draft.selected.len() {
+            lines.push(format!(
+                "{marker} {}",
+                if index + 1 == total { "Submit" } else { "Next" }
+            ));
+        } else {
+            let label = question
+                .options
+                .get(choice)
+                .map_or("Other / 自定义", |option| option.label.as_str());
+            let check = if question.multi_select {
+                if draft.selected[choice] {
+                    "[x] "
+                } else {
+                    "[ ] "
+                }
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "{marker} {}. {check}{}",
+                choice + 1,
+                display_text(label)
+            ));
+        }
+    }
+    let cursor = if other {
+        let (text, column) = draft.custom.window(width.saturating_sub(2));
+        let row = lines.len();
+        lines.push(format!("> {text}"));
+        Some(((column + 2).min(width - 1) as u16, row as u16))
+    } else {
+        lines.push(String::new());
+        None
+    };
+    lines.push(if hint.is_empty() {
+        "↑↓ · Enter 选择 · Esc 取消".to_owned()
     } else {
         hint.to_owned()
     });
-    let frame = crate::terminal_dialogs::DialogFrame::new(
-        lines,
-        None,
-        columns.saturating_sub(1).max(1),
-        rows,
-    );
-    let mut out = io::stdout().lock();
-    queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
+    write_question_frame(lines, cursor, width as u16, rows)
+}
+
+fn draw_question_review(
+    questions: &[Question],
+    drafts: &[QuestionDraft],
+    top: &mut usize,
+) -> Result<()> {
+    let (columns, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+    let width = usize::from(columns).clamp(4, 1000).saturating_sub(1);
+    let viewport = usize::from(rows).clamp(4, 256).saturating_sub(2);
+    let mut details = Vec::new();
+    for (index, (question, draft)) in questions.iter().zip(drafts).enumerate() {
+        details.extend(wrap_display_text(
+            &format!("{}. {}", index + 1, question.question),
+            width,
+        ));
+        details.extend(wrap_display_text(
+            draft.answer.as_deref().unwrap_or("尚未回答"),
+            width,
+        ));
+        details.push(String::new());
+    }
+    *top = (*top).min(details.len().saturating_sub(viewport));
+    let mut lines = vec!["Review answers · 回看答案".to_owned()];
+    lines.extend(details.into_iter().skip(*top).take(viewport));
+    lines.push("Enter 提交 · 数字修改 · Shift-Tab 返回 · Esc 取消".to_owned());
+    write_question_frame(lines, None, width as u16, rows)
+}
+
+fn write_question_frame(
+    lines: Vec<String>,
+    cursor: Option<(u16, u16)>,
+    width: u16,
+    height: u16,
+) -> Result<()> {
+    let frame = crate::terminal_dialogs::DialogFrame::new(lines, cursor, width, height);
+    let mut output = Vec::new();
+    queue!(
+        output,
+        crossterm::cursor::Hide,
+        MoveTo(0, 0),
+        Clear(ClearType::All)
+    )?;
     for (index, line) in frame.lines().iter().enumerate() {
         if index > 0 {
-            queue!(out, Print("\r\n"))?;
+            queue!(output, Print("\r\n"))?;
         }
-        queue!(out, Print(line))?;
+        queue!(output, Print(line))?;
     }
+    if let Some((column, row)) = frame.cursor() {
+        queue!(output, MoveTo(column, row), crossterm::cursor::Show)?;
+    }
+    let mut out = io::stdout().lock();
+    out.write_all(&output)?;
     out.flush()?;
     Ok(())
+}
+
+fn wrap_literal_text(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+    for grapheme in text.graphemes(true) {
+        let cells = UnicodeWidthStr::width(grapheme).max(1);
+        if used > 0 && used + cells > width.max(1) {
+            lines.push(std::mem::take(&mut line));
+            used = 0;
+        }
+        line.push_str(grapheme);
+        used += cells;
+    }
+    lines.push(line);
+    lines
 }
 
 fn display_text(value: &str) -> String {
@@ -497,6 +815,31 @@ fn wrap_display_text(value: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_answer_editor_moves_and_deletes_whole_graphemes() {
+        let mut editor = AnswerEditor::default();
+        assert!(editor.insert("a👨‍👩‍👧‍👦b"));
+        let key = |code| event::KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(editor.key(key(KeyCode::Left)), Some(false));
+        assert_eq!(editor.key(key(KeyCode::Backspace)), Some(true));
+        assert_eq!(editor.text, "ab");
+        assert!(editor.insert("界"));
+        editor.key(key(KeyCode::Home));
+        editor.key(key(KeyCode::Right));
+        editor.key(key(KeyCode::Delete));
+        assert_eq!(editor.text, "ab");
+        assert!(editor.insert("e\u{301}"));
+        editor.key(key(KeyCode::Backspace));
+        assert_eq!(editor.text, "ab");
+        let before = editor.text.clone();
+        assert!(!editor.insert(&"中".repeat(MAX_RESPONSE_BYTES)));
+        assert_eq!(editor.text, before);
+        assert!(editor.text.is_char_boundary(editor.cursor));
+        let (window, column) = editor.window(1);
+        assert!(UnicodeWidthStr::width(window) <= 1);
+        assert_eq!(column, 0);
+    }
 
     #[test]
     fn rejects_duplicate_questions_options_and_explicit_other() {
@@ -606,7 +949,7 @@ mod tests {
         QuestionOption {
             label: label.to_owned(),
             description: "description".to_owned(),
-            _preview: None,
+            preview: None,
         }
     }
 }

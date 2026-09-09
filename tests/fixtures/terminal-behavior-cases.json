@@ -313,7 +313,7 @@
       },
       {
         "send": {
-          "reference": "\r"
+          "both": "\r"
         },
         "expect": {
           "both": "MULTI_ANSWER_DONE"

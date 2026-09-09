@@ -43,12 +43,18 @@ struct Case {
     #[serde(default)]
     request_contains: Vec<String>,
     #[serde(default)]
+    last_request_contains: Vec<String>,
+    #[serde(default)]
+    last_request_excludes: Vec<String>,
+    #[serde(default)]
     tool_result_contains: Vec<String>,
     #[serde(default)]
     exit: bool,
 }
 #[derive(Deserialize)]
 struct Step {
+    #[serde(default)]
+    expected_requests: Option<usize>,
     #[serde(default)]
     inspect: bool,
     #[serde(default)]
@@ -61,7 +67,7 @@ struct Step {
 
 struct Process {
     child: Child,
-    terminal: File,
+    terminal: Option<File>,
     screen: vt100::Parser,
     bytes: usize,
 }
@@ -73,6 +79,14 @@ impl Drop for Process {
             }
             let deadline = Instant::now() + Duration::from_secs(1);
             while self.child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+                if let Some(terminal) = self.terminal.as_mut() {
+                    let mut buffer = [0; 8192];
+                    for _ in 0..32 {
+                        if !matches!(terminal.read(&mut buffer), Ok(count) if count > 0) {
+                            break;
+                        }
+                    }
+                }
                 thread::sleep(Duration::from_millis(20));
             }
             if self.child.try_wait().ok().flatten().is_none() {
@@ -81,7 +95,14 @@ impl Drop for Process {
                 }
             }
         }
-        let _ = self.child.wait();
+        // Closing the PTY also releases kernel terminal-exit/drain waits on
+        // platforms where a killed session leader cannot finish while the
+        // master stays open. Cleanup itself must remain bounded on failures.
+        drop(self.terminal.take());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -168,7 +189,7 @@ impl Process {
         );
         Self {
             child,
-            terminal: unsafe { File::from_raw_fd(master) },
+            terminal: Some(unsafe { File::from_raw_fd(master) }),
             screen: vt100::Parser::new(36, 110, 2000),
             bytes: 0,
         }
@@ -176,7 +197,7 @@ impl Process {
     fn pump(&mut self) {
         let mut buffer = [0; 8192];
         loop {
-            match self.terminal.read(&mut buffer) {
+            match self.terminal.as_mut().unwrap().read(&mut buffer) {
                 Ok(0) => break,
                 Ok(count) => {
                     self.bytes += count;
@@ -371,6 +392,8 @@ fn compare_external_reference_behaviors() {
                 if let Some(send) = step.send.get(name).or_else(|| step.send.get("both")) {
                     process
                         .terminal
+                        .as_mut()
+                        .unwrap()
                         .write_all(send.as_bytes())
                         .unwrap_or_else(|error| {
                             panic!(
@@ -392,6 +415,14 @@ fn compare_external_reference_behaviors() {
                 if step.inspect {
                     println!("SCREEN {name}:\n{}", process.screen.screen().contents());
                 }
+                if let Some(expected) = step.expected_requests {
+                    assert_eq!(
+                        requests.lock().unwrap().len(),
+                        expected,
+                        "{}/{name} step {index}: unexpected model request",
+                        case.name
+                    );
+                }
             }
             if case.exit {
                 let deadline = Instant::now() + Duration::from_secs(5);
@@ -410,6 +441,26 @@ fn compare_external_reference_behaviors() {
                 assert!(
                     request_text.contains(expected),
                     "{}/{name}: request missing {expected}",
+                    case.name
+                );
+            }
+            let last_request = requests
+                .lock()
+                .unwrap()
+                .last()
+                .map(Value::to_string)
+                .unwrap_or_default();
+            for expected in &case.last_request_contains {
+                assert!(
+                    last_request.contains(expected),
+                    "{}/{name}: final request missing {expected}",
+                    case.name
+                );
+            }
+            for excluded in &case.last_request_excludes {
+                assert!(
+                    !last_request.contains(excluded),
+                    "{}/{name}: final request retained {excluded}",
                     case.name
                 );
             }

@@ -174,6 +174,8 @@ scripts/audit-harness.sh
 
 `tests/differential_cli.rs` 用真实 PTY 驱动两个独立 CLI，并用本地 Messages mock 返回相同的确定性模型响应。`tests/fixtures/terminal-behavior-cases.json` 保存可重放的通用场景：帮助和双击退出、权限模式循环、Other 单选与多选、rewind 取消、工具中断后继续、工具输出展开后继续。比较对象是界面状态、操作效果与后续请求内容；这不构成像素或整个产品兼容的声明。
 
+`tests/fixtures/terminal-editing-cases.json` 补充单/双 Esc 草稿处理、自定义答案光标编辑、多题回看修改，以及完成 rewind 后编辑重发。将该文件的数组填入适配文件的 `cases` 即可运行。步骤可用 `expected_requests` 检查当前请求数量；用例可用 `last_request_contains` / `last_request_excludes` 检查最后一次模型请求，避免仅凭界面文字判定恢复成功。方向键与确认应分步发送并等待状态更新；比较失败时关闭 PTY，并有界回收进程。
+
 启动适配放在仓库外的 JSON 中，包含 `adapters.candidate` 与 `adapters.reference`。各项填写 `executable`、`args`、`env`，可选 `files` 为隔离目录内的相对文件名到文本的映射。`{candidate}` 解析为本次构建的 harness，`{root}` 是每次新建的临时用户/工作目录，`{endpoint}` 是本地 mock 地址。省略 `cases` 就使用仓库场景，也可提供有界的自定义场景。参考程序须单独安装；适配器应关闭遥测、插件和额外服务，只使用虚构凭据及 loopback endpoint，并显式选择双方共有的模式和权限。
 
 ```bash

@@ -394,6 +394,14 @@ impl PermissionManager {
             .current(self.mode)
     }
 
+    pub(crate) fn mode_state(&self) -> (PermissionMode, Option<PermissionMode>) {
+        let state = self
+            .session_mode
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (state.current(self.mode), state.pre_plan_mode)
+    }
+
     pub fn set_session_mode(&self, next: PermissionMode) -> Result<bool> {
         let mut mode = self
             .session_mode
@@ -458,6 +466,31 @@ impl PermissionManager {
                 PermissionMode::Default
             }
         }
+    }
+
+    pub(crate) fn restore_recorded_mode(
+        &self,
+        mode: PermissionMode,
+        plan_return: Option<PermissionMode>,
+    ) -> bool {
+        if (mode == PermissionMode::BypassPermissions
+            || mode == PermissionMode::Plan
+                && plan_return == Some(PermissionMode::BypassPermissions))
+            && !self.terminal_bypass_available()
+        {
+            return false;
+        }
+        let mut state = self
+            .session_mode
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.mode = Some(mode);
+        state.pre_plan_mode = if mode == PermissionMode::Plan {
+            plan_return.filter(|mode| *mode != PermissionMode::Plan)
+        } else {
+            None
+        };
+        true
     }
 
     /// Apply an exit after the root-user approval flow has completed.
@@ -3523,6 +3556,29 @@ mod tests {
                 .unwrap(),
             PermissionMode::BypassPermissions
         );
+    }
+
+    #[test]
+    fn historical_modes_do_not_grant_an_unavailable_bypass() {
+        let ordinary = PermissionManager::new(PermissionMode::Default, true, vec![], vec![]);
+        assert!(!ordinary.restore_recorded_mode(PermissionMode::BypassPermissions, None));
+        assert!(!ordinary.restore_recorded_mode(
+            PermissionMode::Plan,
+            Some(PermissionMode::BypassPermissions)
+        ));
+        assert_eq!(ordinary.effective_mode(), PermissionMode::Default);
+        assert!(
+            ordinary.restore_recorded_mode(PermissionMode::Plan, Some(PermissionMode::AcceptEdits))
+        );
+        ordinary.exit_plan_mode().unwrap();
+        assert_eq!(ordinary.effective_mode(), PermissionMode::AcceptEdits);
+        let enabled = ordinary.with_terminal_bypass(true);
+        assert!(enabled.restore_recorded_mode(
+            PermissionMode::Plan,
+            Some(PermissionMode::BypassPermissions)
+        ));
+        enabled.exit_plan_mode().unwrap();
+        assert_eq!(enabled.effective_mode(), PermissionMode::BypassPermissions);
     }
 
     #[test]

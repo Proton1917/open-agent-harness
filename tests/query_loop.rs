@@ -1173,7 +1173,19 @@ Inspect $target directly.
             compact_config: None,
         },
     );
-    engine.run_turn(submission).await.unwrap();
+    let turn = engine.run_turn(submission).await.unwrap();
+    assert_eq!(
+        turn.new_messages[0].local_prompt.as_deref(),
+        Some("/audit src/main.rs")
+    );
+    assert_eq!(
+        turn.new_messages[0].local_permission_mode,
+        Some(PermissionMode::BypassPermissions)
+    );
+    assert_eq!(
+        engine.messages[0].local_prompt,
+        turn.new_messages[0].local_prompt
+    );
     engine.run_turn("normal follow-up".into()).await.unwrap();
     server.join().unwrap();
 
@@ -1182,6 +1194,12 @@ Inspect $target directly.
     assert_eq!(requests[0]["model"], "direct-model");
     assert_eq!(requests[1]["model"], "root-model");
     for request in requests.iter() {
+        for message in request["messages"].as_array().unwrap() {
+            assert!(message.get("local_prompt").is_none());
+            assert!(message.get("local_permission_mode").is_none());
+            assert!(message.get("resubmit_prompt").is_none());
+            assert!(message.get("permission_mode").is_none());
+        }
         let model = request["model"].as_str().unwrap();
         let system = request["system"].as_str().unwrap();
         assert!(

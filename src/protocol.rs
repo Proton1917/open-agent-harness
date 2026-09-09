@@ -456,6 +456,10 @@ fn messages_without_provider_state(messages: &[Message]) -> Result<Vec<Message>>
                 other => other.clone(),
             };
             (!matches!(&content, Value::Array(blocks) if blocks.is_empty())).then_some(Message {
+                local_permission_mode: None,
+                local_plan_return_mode: None,
+                local_prompt: None,
+                local_image_count: None,
                 role: message.role,
                 content,
             })
@@ -5755,6 +5759,10 @@ mod tests {
 
     fn direct_user_media_conversation() -> Vec<Message> {
         vec![Message {
+            local_permission_mode: None,
+            local_plan_return_mode: None,
+            local_prompt: None,
+            local_image_count: None,
             role: Role::User,
             content: json!([
                 {"type":"text", "text":"inspect image"},
@@ -5936,6 +5944,10 @@ mod tests {
             ),
         ] {
             let messages = vec![Message {
+                local_permission_mode: None,
+                local_plan_return_mode: None,
+                local_prompt: None,
+                local_image_count: None,
                 role: Role::User,
                 content: json!([{"type":"image", "source":source}]),
             }];
@@ -5967,6 +5979,10 @@ mod tests {
     fn request_media_has_an_aggregate_decoded_size_limit() {
         let encoded = BASE64.encode(vec![0_u8; 6 * 1024 * 1024 + 1]);
         let messages = vec![Message {
+            local_permission_mode: None,
+            local_plan_return_mode: None,
+            local_prompt: None,
+            local_image_count: None,
             role: Role::User,
             content: json!([
                 {"type":"image", "source":{
@@ -6004,6 +6020,10 @@ mod tests {
             }}]),
         ] {
             let messages = vec![Message {
+                local_permission_mode: None,
+                local_plan_return_mode: None,
+                local_prompt: None,
+                local_image_count: None,
                 role: Role::User,
                 content,
             }];

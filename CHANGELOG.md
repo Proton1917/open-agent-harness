@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Preserve a nonempty draft on the first idle Escape; a second Escape within the existing interval clears it. Empty-input rewind and `/rewind` now share checkpoint and restore-scope selection, initially select the current state, and restore the chosen text/images as an unsent editable draft. Preview and files-only operations leave the composer/history state alone.
+- Record local user-message permission state and original resubmission input across persistence, fork, and rewind. Restored Plan retains its previous return mode; unavailable bypass authorization is never granted from history. Skill/hook expansion and file references are regenerated from the original input, while clipboard images remain distinct from file-origin media. These fields are excluded from API input/output and sanitized before local storage.
+- Add grapheme-safe cursor editing and deletion to custom question answers, retained multi-question navigation, final review for multi-question/multi-select answers, and pageable option previews with stable choice rows. Task hints now use the live task state.
+- Extend the optional PTY differential fixtures with draft Escape, custom cursor editing, multi-question review/editing, and completed rewind/resubmission. Final-request assertions reject stale history, and failed comparison cleanup closes the PTY with bounded child reaping.
+
 - Treat startup Plan as a user-changeable initial mode, retain the mode used immediately before planning, and restore it after root-user approval. Repeated Plan entries preserve that return mode; a rejected or interrupted review keeps Plan active. The bounded, scrollable approval dialog owns the raw terminal reader and handles approve/reject/interrupt without stealing composer input. Trusted default-mode settings retain explicit CLI override precedence.
 
 - Restored selectable bypass permissions after explicit startup authorization: sessions started in bypass can cycle away and back, and `--allow-dangerously-skip-permissions` makes the option available without enabling it immediately. The backend owns the mode cycle; explicit deny/ask rules and root-terminal boundaries remain enforced. Added CLI alias, actual tool-execution PTY coverage, and a reference comparison for the authorized cycle.

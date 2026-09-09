@@ -163,6 +163,7 @@ pub struct QueryEngine {
     last_checkpoint: Option<uuid::Uuid>,
     interrupted_progress: Arc<Mutex<InterruptedProgress>>,
     interrupted_turn: Option<TurnResult>,
+    pending_resubmit_input: Option<(String, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -368,6 +369,7 @@ impl QueryEngine {
             last_checkpoint: None,
             interrupted_progress: Arc::new(Mutex::new(InterruptedProgress::default())),
             interrupted_turn: None,
+            pending_resubmit_input: None,
         }
     }
 
@@ -454,6 +456,7 @@ impl QueryEngine {
     where
         F: Future<Output = ()> + Send,
     {
+        let resubmit_input = self.pending_resubmit_input.take();
         if serde_json::to_vec(&content)?.len() > MAX_USER_CONTENT_BYTES {
             bail!("用户消息超过 {MAX_USER_CONTENT_BYTES} 字节限制")
         }
@@ -471,6 +474,8 @@ impl QueryEngine {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = InterruptedProgress::default();
         let accepted_content = content.clone();
+        let (accepted_permission_mode, accepted_plan_return_mode) =
+            self.tool_context.permissions.mode_state();
         let usage_checkpoint = self.usage.clone();
         self.emit(QueryEvent::TurnStarted);
         let file_checkpoint = if self.tool_context.agent_depth() == 0 {
@@ -523,7 +528,7 @@ impl QueryEngine {
         };
         tokio::pin!(cancel);
         let result = tokio::select! {
-            result = self.run_turn_inner(content) => Some(result),
+            result = self.run_turn_inner(content, accepted_permission_mode, accepted_plan_return_mode, resubmit_input.clone()) => Some(result),
             () = &mut cancel => None,
         };
         let user_interrupted = result.as_ref().is_none_or(|result| {
@@ -555,6 +560,9 @@ impl QueryEngine {
             }
             self.retain_interrupted_turn(
                 accepted_content,
+                accepted_permission_mode,
+                accepted_plan_return_mode,
+                resubmit_input,
                 message_checkpoint_len,
                 compaction_checkpoint,
             );
@@ -758,6 +766,9 @@ impl QueryEngine {
     fn retain_interrupted_turn(
         &mut self,
         accepted_content: Value,
+        accepted_permission_mode: PermissionMode,
+        accepted_plan_return_mode: Option<PermissionMode>,
+        resubmit_input: Option<(String, usize)>,
         original_len: usize,
         original_compactions: usize,
     ) {
@@ -768,6 +779,10 @@ impl QueryEngine {
         let compacted = self.compaction_count != original_compactions;
         if !compacted && self.messages.len() == original_len {
             self.messages.push(Message {
+                local_permission_mode: Some(accepted_permission_mode),
+                local_plan_return_mode: accepted_plan_return_mode,
+                local_prompt: resubmit_input.as_ref().map(|(text, _)| text.clone()),
+                local_image_count: resubmit_input.as_ref().map(|(_, count)| *count),
                 role: Role::User,
                 content: accepted_content,
             });
@@ -965,7 +980,31 @@ impl QueryEngine {
         self.tool_context.permissions.set_session_mode(mode)
     }
 
-    async fn run_turn_inner(&mut self, mut content: Value) -> Result<TurnResult> {
+    pub fn set_resubmit_input(&mut self, text: String, image_count: usize) -> Result<()> {
+        if text.len() > MAX_USER_TEXT_BYTES || image_count > 8 {
+            bail!("resubmission input exceeds editor limits")
+        }
+        self.pending_resubmit_input = Some((text, image_count));
+        Ok(())
+    }
+
+    pub fn restore_rewind_permission_mode(
+        &self,
+        mode: PermissionMode,
+        plan_return: Option<PermissionMode>,
+    ) -> bool {
+        self.tool_context
+            .restore_rewind_permission_mode(mode, plan_return)
+    }
+
+    async fn run_turn_inner(
+        &mut self,
+        mut content: Value,
+        accepted_permission_mode: PermissionMode,
+        accepted_plan_return_mode: Option<PermissionMode>,
+        resubmit_input: Option<(String, usize)>,
+    ) -> Result<TurnResult> {
+        let original_prompt_text = user_content_text(&content);
         let external_file_context = self.tool_context.poll_external_file_changes().await?;
         self.tool_context
             .refresh_workspace_context_if_stale()
@@ -1065,6 +1104,37 @@ impl QueryEngine {
                 ),
             )
         };
+        let resubmit_prompt = direct_skill.as_ref().map(|(skill, _, arguments)| {
+            format!(
+                "/{}{}{}",
+                skill.name,
+                if arguments.is_empty() { "" } else { " " },
+                arguments
+            )
+        });
+        let (resubmit_prompt, resubmit_image_count) = if let Some((text, count)) = resubmit_input {
+            let blocks = content.as_array();
+            let images = blocks.map_or(0, |blocks| {
+                blocks
+                    .iter()
+                    .filter(|block| block["type"] == "image")
+                    .count()
+            });
+            let other_media = blocks.is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| !matches!(block["type"].as_str(), Some("text" | "image")))
+            });
+            if text != user_content_text(&content) || images != count || other_media {
+                (Some(text), Some(count))
+            } else {
+                (None, None)
+            }
+        } else if original_prompt_text != user_content_text(&content) {
+            (resubmit_prompt.or(Some(original_prompt_text)), None)
+        } else {
+            (resubmit_prompt, None)
+        };
         if let Some((skill, invocation, _)) = direct_skill {
             if invocation.execution_context == SkillExecutionContext::Fork {
                 if self.structured_output_required {
@@ -1087,6 +1157,10 @@ impl QueryEngine {
                 let assistant_content = vec![json!({"type":"text", "text":output.content})];
                 let new_messages = vec![
                     Message {
+                        local_permission_mode: Some(accepted_permission_mode),
+                        local_plan_return_mode: accepted_plan_return_mode,
+                        local_prompt: resubmit_prompt.clone(),
+                        local_image_count: resubmit_image_count,
                         role: Role::User,
                         content,
                     },
@@ -1107,6 +1181,10 @@ impl QueryEngine {
             }
         }
         let pending = Message {
+            local_permission_mode: Some(accepted_permission_mode),
+            local_plan_return_mode: accepted_plan_return_mode,
+            local_prompt: resubmit_prompt.clone(),
+            local_image_count: resubmit_image_count,
             role: Role::User,
             content,
         };
@@ -1147,6 +1225,10 @@ impl QueryEngine {
                 .await?;
             if !external_file_context.is_empty() {
                 self.messages.push(Message {
+                    local_permission_mode: None,
+                local_plan_return_mode: None,
+                    local_prompt: None,
+                local_image_count: None,
                     role: Role::User,
                     content: Value::String(format!(
                         "<external-file-change-hook-context>\n{}\n</external-file-change-hook-context>",
@@ -1688,6 +1770,7 @@ impl QueryEngine {
     pub fn clear(&mut self) {
         self.messages.clear();
         self.last_checkpoint = None;
+        self.pending_resubmit_input = None;
     }
 
     pub fn estimated_tokens(&self) -> usize {
@@ -1771,6 +1854,10 @@ impl QueryEngine {
             }
             validate_direct_user_content(content)?;
             messages.push(Message {
+                local_permission_mode: None,
+                local_plan_return_mode: None,
+                local_prompt: None,
+                local_image_count: None,
                 role: Role::User,
                 content: content.clone(),
             });
@@ -2071,6 +2158,10 @@ fn public_messages(messages: &[Message]) -> Vec<Message> {
     messages
         .iter()
         .map(|message| Message {
+            local_permission_mode: message.local_permission_mode,
+            local_plan_return_mode: message.local_plan_return_mode,
+            local_prompt: message.local_prompt.clone(),
+            local_image_count: message.local_image_count,
             role: message.role,
             content: match message.content.as_array() {
                 Some(blocks) => Value::Array(public_content_blocks(blocks)),

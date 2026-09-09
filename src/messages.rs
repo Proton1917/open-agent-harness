@@ -29,6 +29,10 @@ fn normalize_message(message: &Message) -> Option<Message> {
         .filter(|block| !is_empty_block(block))
         .collect::<Vec<_>>();
     (!blocks.is_empty()).then_some(Message {
+        local_permission_mode: None,
+        local_plan_return_mode: None,
+        local_prompt: None,
+        local_image_count: None,
         role: message.role,
         content: Value::Array(blocks),
     })
@@ -144,6 +148,10 @@ fn repair_result_turn(user: Message, tool_ids: &[String]) -> (Message, Option<Me
         }));
     }
     let remaining = (!remaining.is_empty()).then_some(Message {
+        local_permission_mode: None,
+        local_plan_return_mode: None,
+        local_prompt: None,
+        local_image_count: None,
         role: Role::User,
         content: Value::Array(remaining),
     });

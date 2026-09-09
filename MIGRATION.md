@@ -142,6 +142,10 @@ The terminal implements shortcut help, timed double-key rewind/exit, actual perm
 
 A separate opt-in PTY differential runner replays the portable cases in `tests/fixtures/terminal-behavior-cases.json` against explicitly configured external reference software. It uses isolated local state and deterministic loopback model responses. Coverage ledgers describe implemented surfaces; only executed cases provide behavioral comparison evidence.
 
+`tests/fixtures/terminal-editing-cases.json` adds first/second Escape behavior, custom-answer cursor editing, retained multi-question review, and a completed rewind followed by edited resubmission. Rewind starts at the current boundary, confirms the restoration scope, and restores an unsent draft. The comparison asserts request counts before submission and checks that the next request excludes the discarded answer. Local PTY regressions additionally verify preview paging/stable choice rows and fresh file-image resubmission without duplicate attachments.
+
+Each accepted user message can carry local permission/Plan-return and original-input metadata. Local session storage preserves and sanitizes it; ordinary API serialization/deserialization neither sends nor accepts it. Conversation rewind restores the recorded mode only when it is authorized for the current root session. Original Skill/file invocations are re-expanded on submission; clipboard images are retained separately. Legacy messages without metadata retain the current mode, and unsupported legacy attachments fail before rewind mutates state.
+
 Trusted `skillSources` imports standard workflow files/packages/collections through configuration, with bounded traversal, opt-in linked entries and request-boundary refresh. Ordinary prompts receive an index and invoked workflows receive their body. Every outbound model request carries the currently configured model identifier, including scoped overrides, while distinguishing metadata from verification of underlying model weights.
 
 

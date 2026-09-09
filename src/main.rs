@@ -1573,7 +1573,7 @@ async fn run(
                             checkpoint_catalog(&active_file_histories)?,
                             &rewind_message_snapshot,
                         );
-                        let mut rewind_picker = || select_rewind_checkpoint(&rewind_options);
+                        let mut rewind_picker = || select_rewind_action(&rewind_options);
                         let mut set_permission_mode = |next| {
                             command_context.set_terminal_permission_mode(next)
                         };
@@ -1804,6 +1804,8 @@ async fn run(
                     ui.record_user_input(input.trim())?;
                 }
             }
+            let resubmit_input = input.clone();
+            let resubmit_image_count = clipboard_images.len();
             let input = match resolve_mcp_prompt_input(
                 input,
                 &mcp_prompt_commands,
@@ -2819,57 +2821,8 @@ async fn run(
                             checkpoint_catalog(&active_file_histories)?,
                             &engine.messages,
                         );
-                        let checkpoint = match select_rewind_checkpoint(&options)? {
-                            ModelPickerOutcome::Selected(checkpoint) => checkpoint,
-                            ModelPickerOutcome::Cancelled => continue,
-                        };
-                        let can_restore_code = checkpoint.parse::<Uuid>().is_ok();
-                        let mut actions = Vec::new();
-                        if can_restore_code {
-                            actions.extend([
-                                ("both", "Restore code and conversation", "Rewind both state surfaces"),
-                                ("conversation", "Restore conversation only", "Keep workspace files unchanged"),
-                                ("files", "Restore code only", "Keep conversation history unchanged"),
-                            ]);
-                        } else {
-                            actions.push((
-                                "conversation",
-                                "Restore conversation",
-                                "Code restore is unavailable for this message",
-                            ));
-                        }
-                        actions.extend([
-                            ("summarize", "Summarize from here", "Keep earlier messages and compact the selected point onward"),
-                            ("preview", "Preview only", "Show what would change without modifying state"),
-                        ]);
-                        let actions = actions
-                        .into_iter()
-                        .map(|(value, display_name, description)| ModelOption {
-                            value: value.to_owned(),
-                            display_name: display_name.to_owned(),
-                            description: description.to_owned(),
-                        })
-                        .collect::<Vec<_>>();
-                        match select_option_dialog(
-                            &actions,
-                            if can_restore_code { "both" } else { "conversation" },
-                            "Restore scope",
-                            "Choose whether to restore conversation, code, or both.",
-                        )? {
-                            ModelPickerOutcome::Selected(action) => match action.as_str() {
-                                "both" => format!("{checkpoint} --confirm"),
-                                "conversation" => {
-                                    if can_restore_code {
-                                        format!("{checkpoint} --conversation-only --confirm")
-                                    } else {
-                                        format!("{checkpoint} --confirm")
-                                    }
-                                }
-                                "files" => format!("{checkpoint} --files-only --confirm"),
-                                "summarize" => format!("__summarize__ {checkpoint}"),
-                                "preview" => checkpoint,
-                                _ => unreachable!("fixed rewind action"),
-                            },
+                        match select_rewind_action(&options)? {
+                            ModelPickerOutcome::Selected(argument) => argument,
                             ModelPickerOutcome::Cancelled => continue,
                         }
                     } else {
@@ -2911,19 +2864,23 @@ async fn run(
                         }
                         continue;
                     }
-                    if let Err(error) = handle_rewind_command(
+                    let previous_session = active_store.id;
+                    let previous_message_count = engine.messages.len();
+                    let rewind = handle_rewind_command(
                         &mut engine,
                         &mut active_store,
                         &mut active_file_histories,
                         &command_context,
                         &argument,
-                    ) {
+                    );
+                    if let Err(error) = &rewind {
                         eprintln!("Rewind failed: {error:#}");
-                    } else {
+                    } else if active_store.id != previous_session || engine.messages.len() != previous_message_count {
                         let color = active_store.color()?;
                         editor.set_prompt_color(color.as_deref())?;
                         ui.set_prompt_color(color.as_deref())?;
                         editor.seed_history(conversation_prompt_history(&engine.messages));
+                        if let Ok(Some(draft)) = rewind { editor.restore_draft(draft); }
                         if enhanced_terminal {
                             ui.replace_fullscreen_transcript(&transcript_lines(
                                 &engine.messages,
@@ -3508,6 +3465,7 @@ async fn run(
             };
             idle_notifications.record_user_activity();
             let sleep_guard = sleep_inhibitor.start_work();
+            engine.set_resubmit_input(resubmit_input, resubmit_image_count)?;
             let turn = if enhanced_terminal {
                 run_active_terminal_turn(
                     &mut engine,
@@ -6710,6 +6668,87 @@ fn checkpoint_catalog(histories: &[FileHistory]) -> Result<Vec<CheckpointInfo>> 
     Ok(checkpoints)
 }
 
+fn select_rewind_action(options: &[ModelOption]) -> Result<ModelPickerOutcome> {
+    let checkpoint = match select_rewind_checkpoint(options)? {
+        ModelPickerOutcome::Selected(checkpoint) => checkpoint,
+        ModelPickerOutcome::Cancelled => return Ok(ModelPickerOutcome::Cancelled),
+    };
+    let can_restore_code = checkpoint.parse::<Uuid>().is_ok();
+    let mut actions = Vec::new();
+    if can_restore_code {
+        actions.extend([
+            (
+                "both",
+                "Restore code and conversation",
+                "Rewind both state surfaces",
+            ),
+            (
+                "conversation",
+                "Restore conversation only",
+                "Keep workspace files unchanged",
+            ),
+            (
+                "files",
+                "Restore code only",
+                "Keep conversation history unchanged",
+            ),
+        ]);
+    } else {
+        actions.push((
+            "conversation",
+            "Restore conversation",
+            "Code restore is unavailable for this message",
+        ));
+    }
+    actions.extend([
+        (
+            "summarize",
+            "Summarize from here",
+            "Keep earlier messages and compact the selected point onward",
+        ),
+        (
+            "preview",
+            "Preview only",
+            "Show what would change without modifying state",
+        ),
+    ]);
+    let actions = actions
+        .into_iter()
+        .map(|(value, display_name, description)| ModelOption {
+            value: value.to_owned(),
+            display_name: display_name.to_owned(),
+            description: description.to_owned(),
+        })
+        .collect::<Vec<_>>();
+    let argument = match select_option_dialog(
+        &actions,
+        if can_restore_code {
+            "both"
+        } else {
+            "conversation"
+        },
+        "Restore scope",
+        "Choose whether to restore conversation, code, or both.",
+    )? {
+        ModelPickerOutcome::Selected(action) => match action.as_str() {
+            "both" => format!("{checkpoint} --confirm"),
+            "conversation" => {
+                if can_restore_code {
+                    format!("{checkpoint} --conversation-only --confirm")
+                } else {
+                    format!("{checkpoint} --confirm")
+                }
+            }
+            "files" => format!("{checkpoint} --files-only --confirm"),
+            "summarize" => format!("__summarize__ {checkpoint}"),
+            "preview" => checkpoint,
+            _ => unreachable!("fixed rewind action"),
+        },
+        ModelPickerOutcome::Cancelled => return Ok(ModelPickerOutcome::Cancelled),
+    };
+    Ok(ModelPickerOutcome::Selected(argument))
+}
+
 fn checkpoint_picker_options(
     mut checkpoints: Vec<CheckpointInfo>,
     messages: &[Message],
@@ -6727,19 +6766,22 @@ fn checkpoint_picker_options(
         .filter(|(_, message)| selectable_user_message(message))
         .map(|(message_count, message)| {
             let checkpoint = by_message.get(&message_count);
-            let prompt = match &message.content {
-                Value::String(text) => text.clone(),
-                Value::Array(blocks) => blocks
-                    .iter()
-                    .filter_map(|block| {
-                        (block.get("type").and_then(Value::as_str) == Some("text"))
-                            .then(|| block.get("text").and_then(Value::as_str))
-                            .flatten()
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                _ => String::new(),
-            };
+            let prompt = message
+                .local_prompt
+                .clone()
+                .unwrap_or_else(|| match &message.content {
+                    Value::String(text) => text.clone(),
+                    Value::Array(blocks) => blocks
+                        .iter()
+                        .filter_map(|block| {
+                            (block.get("type").and_then(Value::as_str) == Some("text"))
+                                .then(|| block.get("text").and_then(Value::as_str))
+                                .flatten()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    _ => String::new(),
+                });
             ModelOption {
                 value: checkpoint.map_or_else(
                     || format!("conversation:{message_count}"),
@@ -6905,15 +6947,109 @@ fn print_checkpoint_diff(
     Ok(())
 }
 
+fn rewind_prompt_draft(
+    messages: &[Message],
+    index: usize,
+) -> Result<Option<open_agent_harness::terminal::PromptDraft>> {
+    let Some(message) = messages
+        .get(index)
+        .filter(|message| selectable_user_message(message))
+    else {
+        return Ok(None);
+    };
+    let mut text = message.local_prompt.clone().unwrap_or_default();
+    let mut images = Vec::new();
+    let image_count = message.content.as_array().map_or(0, |blocks| {
+        blocks
+            .iter()
+            .filter(|block| block["type"] == "image")
+            .count()
+    });
+    let skip_images = message
+        .local_image_count
+        .map_or(0, |retained| image_count.saturating_sub(retained));
+    let mut seen_images = 0usize;
+    match &message.content {
+        Value::String(value) => {
+            if message.local_prompt.is_none() {
+                if value.len() > MAX_USER_INPUT_BYTES {
+                    bail!("rewind text exceeds editor input limit")
+                }
+                text.clone_from(value);
+            }
+        }
+        Value::Array(blocks) => {
+            for block in blocks {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if message.local_prompt.is_some() {
+                            continue;
+                        }
+                        let value = block["text"]
+                            .as_str()
+                            .context("rewind text block is invalid")?;
+                        if text.len().saturating_add(value.len()).saturating_add(1)
+                            > MAX_USER_INPUT_BYTES
+                        {
+                            bail!("rewind text exceeds editor input limit")
+                        }
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(value);
+                    }
+                    Some("image") => {
+                        seen_images += 1;
+                        if seen_images <= skip_images {
+                            continue;
+                        }
+                        if images.len() >= 8 {
+                            bail!("rewind image count exceeds editor limit")
+                        }
+                        let source = &block["source"];
+                        if source["type"] != "base64" {
+                            bail!("rewind draft requires embedded image data")
+                        }
+                        let data = source["data"]
+                            .as_str()
+                            .context("rewind image data is missing")?;
+                        if data.len() > 12 * 1024 * 1024 {
+                            bail!("rewind image exceeds draft size limit")
+                        }
+                        let normalized = normalize_image(BASE64_STANDARD.decode(data)?)?;
+                        images.push(ClipboardImage {
+                            bytes: normalized.bytes,
+                            media_type: normalized.media_type,
+                            width: normalized.display_width,
+                            height: normalized.display_height,
+                        });
+                    }
+                    Some("document")
+                        if message.local_prompt.is_some()
+                            && message.local_image_count.is_some() => {}
+                    _ => bail!(
+                        "this message contains an attachment that cannot be restored to the editor"
+                    ),
+                }
+            }
+        }
+        _ => bail!("rewind prompt content is invalid"),
+    }
+    Ok(Some(open_agent_harness::terminal::PromptDraft::new(
+        text, images,
+    )?))
+}
+
 fn handle_rewind_command(
     engine: &mut QueryEngine,
     store: &mut SessionStore,
     histories: &mut Vec<FileHistory>,
     context: &ToolContext,
     argument: &str,
-) -> Result<()> {
+) -> Result<Option<open_agent_harness::terminal::PromptDraft>> {
     if argument.trim() == "list" {
-        return print_checkpoint_catalog(histories);
+        print_checkpoint_catalog(histories)?;
+        return Ok(None);
     }
     let mut tokens = argument.split_whitespace();
     if let Some(target) = tokens
@@ -6947,8 +7083,9 @@ fn handle_rewind_command(
             );
             println!("  workspace: unchanged (no code checkpoint for this message)");
             println!("  confirm with: /rewind conversation:{message_count} --confirm");
-            return Ok(());
+            return Ok(None);
         }
+        let draft = rewind_prompt_draft(&engine.messages, message_count)?;
         let original = store.id;
         commit_rewind_fork(
             engine,
@@ -6962,11 +7099,13 @@ fn handle_rewind_command(
                 conversation: true,
             },
         )?;
-        println!(
-            "Conversation restored in fork {}. Original session {original} remains resumable.",
-            store.id
-        );
-        return Ok(());
+        if store.persistence_enabled() {
+            println!("Conversation restored in fork {}.", store.id);
+            println!("Original session {original} remains resumable.");
+        } else {
+            println!("Conversation restored.");
+        }
+        return Ok(draft);
     }
     let options = parse_rewind_options(engine, histories, argument)?;
     let (stats, message_count) = engine.diff_files(options.checkpoint)?;
@@ -7002,9 +7141,14 @@ fn handle_rewind_command(
             "  confirm with: /rewind {}{} --confirm",
             options.checkpoint, scope
         );
-        return Ok(());
+        return Ok(None);
     }
 
+    let draft = if options.conversation {
+        rewind_prompt_draft(&engine.messages, message_count)?
+    } else {
+        None
+    };
     let original = store.id;
     let report = commit_rewind_fork(
         engine,
@@ -7028,13 +7172,18 @@ fn handle_rewind_command(
         );
     }
     if options.conversation {
-        println!(
-            "  conversation: {} message(s) in fork {}; original {original} remains resumable",
-            engine.messages.len(),
-            store.id
-        );
+        if store.persistence_enabled() {
+            println!(
+                "  conversation: {} message(s) in fork {}",
+                engine.messages.len(),
+                store.id
+            );
+            println!("  original {original} remains resumable");
+        } else {
+            println!("  conversation: {} message(s)", engine.messages.len());
+        }
     }
-    Ok(())
+    Ok(draft)
 }
 
 fn commit_rewind_fork(
@@ -7052,6 +7201,14 @@ fn commit_rewind_fork(
             .rewind_files(checkpoint)
             .map(|(report, _)| Some(report));
     }
+    let permission_mode = engine
+        .messages
+        .get(options.message_count)
+        .and_then(|message| {
+            message
+                .local_permission_mode
+                .map(|mode| (mode, message.local_plan_return_mode))
+        });
     if !store.persistence_enabled() {
         let report = options
             .checkpoint
@@ -7062,6 +7219,7 @@ fn commit_rewind_fork(
             bail!("rewind message_count exceeds the in-memory conversation")
         }
         engine.messages.truncate(options.message_count);
+        restore_rewind_mode(context, permission_mode);
         return Ok(report);
     }
     let original_id = store.id;
@@ -7132,7 +7290,21 @@ fn commit_rewind_fork(
     install_session_state_recorders(context, &next_store);
     *store = next_store;
     *histories = next_histories;
+    restore_rewind_mode(context, permission_mode);
     Ok(report)
+}
+
+fn restore_rewind_mode(
+    context: &ToolContext,
+    mode: Option<(PermissionMode, Option<PermissionMode>)>,
+) {
+    if let Some((mode, plan_return)) = mode {
+        if !context.restore_rewind_permission_mode(mode, plan_return) {
+            eprintln!(
+                "Saved permission mode is unavailable in this session; the current mode is retained."
+            );
+        }
+    }
 }
 
 fn discard_failed_rewind_fork(
@@ -7164,6 +7336,11 @@ fn apply_rewind(
     conversation: bool,
 ) -> Result<(Option<RewindReport>, usize)> {
     let (_, message_count) = engine.diff_files(checkpoint)?;
+    let permission_mode = engine.messages.get(message_count).and_then(|message| {
+        message
+            .local_permission_mode
+            .map(|mode| (mode, message.local_plan_return_mode))
+    });
     let old_messages = engine.messages.clone();
     if conversation {
         if store.persistence_enabled() {
@@ -7192,6 +7369,15 @@ fn apply_rewind(
     } else {
         None
     };
+    if conversation {
+        if let Some((mode, plan_return)) = permission_mode {
+            if !engine.restore_rewind_permission_mode(mode, plan_return) {
+                eprintln!(
+                    "Saved permission mode is unavailable in this session; the current mode is retained."
+                );
+            }
+        }
+    }
     Ok((report, message_count))
 }
 
@@ -8299,21 +8485,23 @@ fn conversation_prompt_history(messages: &[Message]) -> Vec<String> {
         .iter()
         .filter(|message| message.role == Role::User)
         .filter_map(|message| match &message.content {
-            Value::String(text) => Some(text.clone()),
+            Value::String(text) => Some(message.local_prompt.as_ref().unwrap_or(text).clone()),
             Value::Array(blocks)
                 if !blocks.iter().any(|block| {
                     block.get("type").and_then(Value::as_str) == Some("tool_result")
                 }) =>
             {
-                let text = blocks
-                    .iter()
-                    .filter_map(|block| {
-                        (block.get("type").and_then(Value::as_str) == Some("text"))
-                            .then(|| block.get("text").and_then(Value::as_str))
-                            .flatten()
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let text = message.local_prompt.clone().unwrap_or_else(|| {
+                    blocks
+                        .iter()
+                        .filter_map(|block| {
+                            (block.get("type").and_then(Value::as_str) == Some("text"))
+                                .then(|| block.get("text").and_then(Value::as_str))
+                                .flatten()
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
                 (!text.trim().is_empty()).then_some(text)
             }
             _ => None,
@@ -9775,6 +9963,31 @@ mod tests {
     use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba};
 
     use super::*;
+
+    #[test]
+    fn history_and_rewind_picker_use_the_original_invocation() {
+        let mut skill = Message::user_text("expanded skill body and hook context");
+        skill.local_prompt = Some("/audit src/main.rs".to_owned());
+        let mut file = Message::user_text("unused");
+        file.content = json!([{"type":"text","text":"file content expansion"}]);
+        file.local_prompt = Some("inspect @notes.txt".to_owned());
+        let messages = vec![
+            skill,
+            Message::assistant(vec![json!({"type":"text","text":"answer"})]),
+            Message::tool_results(vec![
+                json!({"type":"tool_result","tool_use_id":"fixture","content":"result"}),
+            ]),
+            file,
+        ];
+        assert_eq!(
+            conversation_prompt_history(&messages),
+            vec!["/audit src/main.rs", "inspect @notes.txt"]
+        );
+        let options = checkpoint_picker_options(Vec::new(), &messages);
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0].display_name, "/audit src/main.rs");
+        assert_eq!(options[1].display_name, "inspect @notes.txt");
+    }
 
     #[derive(Clone)]
     struct SharedWriter(Arc<Mutex<Vec<u8>>>);

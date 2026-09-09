@@ -1872,6 +1872,7 @@ pub struct InputEditor {
     everywhere_history: Vec<String>,
     history_limit: usize,
     stashed_prompt: Option<EditorSnapshot>,
+    next_draft: Option<PromptDraft>,
     keybindings: KeybindingManager,
     vim: Option<VimState>,
     ui: Option<ConversationUi>,
@@ -2331,6 +2332,25 @@ pub struct PromptRead {
     pub text: String,
     pub permission_mode: PermissionMode,
     pub clipboard_images: Vec<ClipboardImage>,
+}
+
+pub struct PromptDraft {
+    text: String,
+    images: Vec<ClipboardImage>,
+}
+
+impl PromptDraft {
+    pub fn new(text: String, images: Vec<ClipboardImage>) -> Result<Self> {
+        if text.len() > MAX_INPUT_BYTES
+            || images.len() > MAX_CLIPBOARD_ATTACHMENTS
+            || images.iter().fold(0usize, |total, image| {
+                total.saturating_add(image.bytes.len())
+            }) > MAX_CLIPBOARD_ATTACHMENT_BYTES
+        {
+            anyhow::bail!("restored prompt exceeds editor resource limits")
+        }
+        Ok(Self { text, images })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4167,14 +4187,27 @@ fn show_keyboard_shortcuts() -> Result<()> {
 }
 
 pub fn select_rewind_checkpoint(options: &[ModelOption]) -> Result<ModelPickerOutcome> {
-    let current = options.last().map_or("", |option| option.value.as_str());
-    select_option(
-        options,
-        current,
+    let mut choices = options.to_vec();
+    if !choices.is_empty() {
+        choices.push(ModelOption {
+            value: "__current__".to_owned(),
+            display_name: "(current)".to_owned(),
+            description: "Keep the current conversation".to_owned(),
+        });
+    }
+    let outcome = select_option(
+        &choices,
+        "__current__",
         "Restore conversation",
-        "Choose a prior user-message boundary. Enter restores it; Escape keeps the current conversation.",
+        "Choose a prior user-message boundary. Enter opens restore options; Escape keeps the current conversation.",
         false,
-    )
+    )?;
+    Ok(match outcome {
+        ModelPickerOutcome::Selected(value) if value == "__current__" => {
+            ModelPickerOutcome::Cancelled
+        }
+        outcome => outcome,
+    })
 }
 
 pub fn select_option_dialog(
@@ -5002,6 +5035,7 @@ impl Default for InputEditor {
             everywhere_history: Vec::new(),
             history_limit: 200,
             stashed_prompt: None,
+            next_draft: None,
             keybindings: KeybindingManager::new(KeybindingManager::default_user_path()),
             vim: None,
             ui: None,
@@ -5012,6 +5046,9 @@ impl Default for InputEditor {
 }
 
 impl InputEditor {
+    pub fn restore_draft(&mut self, draft: PromptDraft) {
+        self.next_draft = Some(draft);
+    }
     pub fn attach_ui(&mut self, ui: ConversationUi) {
         self.ui = Some(ui);
     }
@@ -5105,8 +5142,13 @@ impl InputEditor {
         #[cfg(unix)]
         let suspend_signal = SuspendSignalGuard::register()?;
         let mut out = io::stdout();
-        let mut buffer = String::new();
-        let mut cursor_byte = 0usize;
+        let restored = self.next_draft.take();
+        let restored_draft = restored.is_some();
+        let (mut buffer, images) = restored.map_or_else(
+            || (String::new(), Vec::new()),
+            |draft| (draft.text, draft.images),
+        );
+        let mut cursor_byte = buffer.len();
         let mut rendered = RenderedInput::default();
         let mut navigation_history = self.project_history.clone();
         navigation_history.retain(|entry| !self.history.contains(entry));
@@ -5120,7 +5162,14 @@ impl InputEditor {
         let mut live_status_line = status_line.map(ToOwned::to_owned);
         let mut live_tasks = todos.to_vec();
         let mut live_task_count = task_count;
-        let mut hint = String::new();
+        let mut hint = if restored_draft {
+            format!(
+                "Restored message draft · {} mode · edit before sending",
+                mode_label(mode)
+            )
+        } else {
+            String::new()
+        };
         let mut kill_ring = VecDeque::<String>::new();
         let mut last_yank: Option<(usize, usize, usize)> = None;
         let mut undo_stack = Vec::<EditorSnapshot>::new();
@@ -5131,7 +5180,7 @@ impl InputEditor {
         let mut pending_fullscreen_action: Option<(Instant, u16, u16, TranscriptAction)> = None;
         let mut fullscreen_selecting = false;
         let mut fullscreen_composer_hit_map = FullscreenComposerHitMap::default();
-        let mut clipboard_images: Arc<Vec<ClipboardImage>> = Arc::new(Vec::new());
+        let mut clipboard_images: Arc<Vec<ClipboardImage>> = Arc::new(images);
         let mut pasted_texts: Arc<HashMap<u32, String>> = Arc::new(HashMap::new());
         let mut next_paste_id = 1u32;
         let mut selected_suggestion = 0usize;
@@ -5155,7 +5204,7 @@ impl InputEditor {
             }
             if last_escape_press.is_some_and(|time| time.elapsed() > DOUBLE_PRESS_TIMEOUT) {
                 last_escape_press = None;
-                if hint == "Press Esc again to rewind" {
+                if hint == "Press Esc again to rewind" || hint == "Press Esc again to clear input" {
                     hint.clear();
                     needs_redraw = true;
                 }
@@ -6617,15 +6666,23 @@ impl InputEditor {
                             code: KeyCode::Esc, ..
                         } => {
                             if !buffer.is_empty() || !clipboard_images.is_empty() {
-                                if !buffer.trim().is_empty() {
-                                    self.push_history(buffer.clone());
+                                if last_escape_press
+                                    .is_some_and(|time| time.elapsed() <= DOUBLE_PRESS_TIMEOUT)
+                                {
+                                    if !buffer.trim().is_empty() {
+                                        self.push_history(buffer.clone());
+                                    }
+                                    buffer.clear();
+                                    clipboard_images = Arc::new(Vec::new());
+                                    pasted_texts = Arc::new(HashMap::new());
+                                    selected_attachment = None;
+                                    cursor_byte = 0;
+                                    last_escape_press = None;
+                                    hint = "Input cleared and saved to history".to_owned();
+                                } else {
+                                    last_escape_press = Some(Instant::now());
+                                    hint = "Press Esc again to clear input".to_owned();
                                 }
-                                buffer.clear();
-                                clipboard_images = Arc::new(Vec::new());
-                                pasted_texts = Arc::new(HashMap::new());
-                                selected_attachment = None;
-                                cursor_byte = 0;
-                                hint = "Input cleared and saved to history".to_owned();
                             } else {
                                 if last_escape_press
                                     .is_some_and(|time| time.elapsed() <= DOUBLE_PRESS_TIMEOUT)
@@ -6755,10 +6812,10 @@ impl InputEditor {
                         } => {
                             show_todos = !show_todos;
                             hint = if show_todos {
-                                if todos.is_empty() {
+                                if live_tasks.is_empty() {
                                     "Todo list is empty · Ctrl-T to close".to_owned()
                                 } else {
-                                    format!("{} todo item(s) · Ctrl-T to close", todos.len())
+                                    "Tasks · Ctrl-T to close".to_owned()
                                 }
                             } else {
                                 "Todo list hidden".to_owned()

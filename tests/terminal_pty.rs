@@ -71,7 +71,7 @@ fn resumed_session_stays_listed_and_repeated_selection_keeps_its_history() {
         &mut terminal,
         &format!("Session {} is already active", saved.id),
     );
-    terminal.write_all(b"/stats\r").unwrap();
+    terminal.write_all(b"\x15/stats\r").unwrap();
     let stats = read_command_ready(&mut terminal, "messages: 1 user · 1 assistant/tool");
     assert!(stats.contains(&saved.id.to_string()), "{stats}");
     terminal.write_all(b"\x1b").unwrap();
@@ -97,7 +97,7 @@ fn resumed_session_stays_listed_and_repeated_selection_keeps_its_history() {
     assert_eq!(branch.parent_session_id, Some(saved.id));
     terminal.write_all(b"/clear\r").unwrap();
     read_command_ready(&mut terminal, "Conversation cleared");
-    terminal.write_all(b"/stats\r").unwrap();
+    terminal.write_all(b"\x15/stats\r").unwrap();
     read_command_ready(&mut terminal, "messages: 0 user · 0 assistant/tool");
     terminal
         .write_all(format!("/resume {}\r", saved.id).as_bytes())
@@ -107,13 +107,13 @@ fn resumed_session_stays_listed_and_repeated_selection_keeps_its_history() {
         .write_all(b"/rewind conversation:0 --confirm\r")
         .unwrap();
     read_command_ready(&mut terminal, "Conversation restored in fork");
-    terminal.write_all(b"/stats\r").unwrap();
+    terminal.write_all(b"\x15/stats\r").unwrap();
     read_command_ready(&mut terminal, "messages: 0 user · 0 assistant/tool");
     terminal
         .write_all(format!("/resume {}\r", branch.id).as_bytes())
         .unwrap();
     read_command_ready(&mut terminal, &format!("Resumed session {}", branch.id));
-    terminal.write_all(b"/stats\r").unwrap();
+    terminal.write_all(b"\x15/stats\r").unwrap();
     read_command_ready(&mut terminal, "messages: 1 user · 1 assistant/tool");
     assert_eq!(saved.load_history().unwrap(), history);
     assert_eq!(
@@ -123,6 +123,324 @@ fn resumed_session_stays_listed_and_repeated_selection_keeps_its_history() {
         history
     );
     exit_with_slash(&mut child, &mut terminal);
+}
+
+#[test]
+fn rewind_keyboard_and_slash_restore_text_and_images_as_an_unsent_draft() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+    use open_agent_harness::{
+        session::{SessionStateRoot, SessionStore},
+        types::Message,
+    };
+    let _serial = serial_terminal_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(storage.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = SessionStateRoot::open(storage.path()).unwrap();
+    let saved = SessionStore::create_in(workspace.path(), &root, true).unwrap();
+    let mut image = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut image, image::ImageFormat::Png)
+        .unwrap();
+    let history = vec![
+        Message {
+            local_permission_mode: Some(
+                open_agent_harness::permissions::PermissionMode::AcceptEdits,
+            ),
+            local_plan_return_mode: None,
+            local_prompt: None,
+            local_image_count: None,
+            role: open_agent_harness::types::Role::User,
+            content: serde_json::json!([
+                {"type":"text","text":"Restore this question"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":BASE64.encode(image.into_inner())}}
+            ]),
+        },
+        Message::assistant(vec![serde_json::json!({"type":"text","text":"Old answer"})]),
+    ];
+    saved.append(&history).unwrap();
+    for keyboard in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("rewind request missing: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let request = read_request(&mut stream);
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let body: serde_json::Value =
+                serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert!(body["system"].to_string().contains("Mode: accept-edits."));
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(
+                messages.len(),
+                1,
+                "restored history must stop before the edited question"
+            );
+            let content = messages[0]["content"].as_array().unwrap();
+            assert!(
+                content
+                    .iter()
+                    .any(|block| block["text"] == "Restore this question updated")
+            );
+            let image = content
+                .iter()
+                .find(|block| block["type"] == "image")
+                .unwrap();
+            let decoded = image::load_from_memory(
+                &BASE64
+                    .decode(image["source"]["data"].as_str().unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (2, 2));
+            let response = text_stream("REWIND_EDITED_DONE");
+            write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}", response.len()).unwrap();
+        });
+        let (mut child, mut terminal) = spawn_terminal_in(
+            &[&format!("HARNESS_BASE_URL=http://{address}")],
+            &[
+                "--session-state-root",
+                storage.path().to_str().unwrap(),
+                "--resume",
+                &saved.id.to_string(),
+            ],
+            false,
+            Some(workspace.path()),
+        );
+        read_command_ready(&mut terminal, "? for shortcuts");
+        if keyboard {
+            terminal.write_all(b"\x1b").unwrap();
+            read_until(&mut terminal, "Press Esc again", Duration::from_secs(3));
+            terminal.write_all(b"\x1b").unwrap();
+        } else {
+            terminal.write_all(b"/rewind\r").unwrap();
+        }
+        read_until(
+            &mut terminal,
+            "Restore conversation",
+            Duration::from_secs(3),
+        );
+        terminal.write_all(b"\x1b[A\r").unwrap();
+        read_until(&mut terminal, "Restore scope", Duration::from_secs(3));
+        terminal.write_all(b"\r").unwrap();
+        let restored = read_command_ready(&mut terminal, "Restored message draft");
+        assert!(restored.contains("Restore this question"), "{restored}");
+        read_available(&mut terminal, Duration::from_millis(200));
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "rewind must not submit the draft"
+        );
+        terminal.write_all(b" updated\r").unwrap();
+        read_command_ready(&mut terminal, "REWIND_EDITED_DONE");
+        assert_eq!(saved.load_history().unwrap(), history);
+        exit_with_slash(&mut child, &mut terminal);
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn rewind_resubmits_file_references_with_fresh_media_and_recorded_mode() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+    use open_agent_harness::{
+        permissions::PermissionMode,
+        session::{SessionStateRoot, SessionStore},
+    };
+    let _serial = serial_terminal_test();
+    let workspace = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(storage.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = SessionStateRoot::open(storage.path()).unwrap();
+    let attachment = workspace.path().join("attachment.png");
+    image::DynamicImage::new_rgb8(2, 2)
+        .save(&attachment)
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let requests = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let captured = Arc::clone(&requests);
+    let server = thread::spawn(move || {
+        for marker in ["FILE_FIRST_DONE", "FILE_REWOUND_DONE"] {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("file resubmission request missing: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let request = read_request(&mut stream);
+            captured
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap());
+            let response = text_stream(marker);
+            write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}", response.len()).unwrap();
+        }
+    });
+    let (mut child, mut terminal) = spawn_terminal_in(
+        &[&format!("HARNESS_BASE_URL=http://{address}")],
+        &[
+            "--session-state-root",
+            storage.path().to_str().unwrap(),
+            "--permission-mode",
+            "accept-edits",
+        ],
+        false,
+        Some(workspace.path()),
+    );
+    read_command_ready(&mut terminal, "accept edits on");
+    terminal.write_all(b"inspect @attachment.png\r").unwrap();
+    read_command_ready(&mut terminal, "FILE_FIRST_DONE");
+    terminal.write_all(b"/stats\r").unwrap();
+    read_command_ready(&mut terminal, "messages: 1 user · 1 assistant/tool");
+    let saved = SessionStore::list_in(workspace.path(), &root, 10)
+        .unwrap()
+        .remove(0);
+    let (_, history) = SessionStore::resume_in(workspace.path(), saved.id, &root, true).unwrap();
+    assert_eq!(
+        history[0].local_prompt.as_deref(),
+        Some("inspect @attachment.png")
+    );
+    assert_eq!(history[0].local_image_count, Some(0));
+    assert_eq!(
+        history[0].local_permission_mode,
+        Some(PermissionMode::AcceptEdits)
+    );
+    image::DynamicImage::new_rgb8(3, 2)
+        .save(&attachment)
+        .unwrap();
+    terminal.write_all(b"\x1b[27;2u").unwrap();
+    read_command_ready(&mut terminal, "default mode");
+    terminal
+        .write_all(b"/rewind conversation:0 --confirm\r")
+        .unwrap();
+    let restored = read_command_ready(&mut terminal, "Restored message draft");
+    assert!(restored.contains("inspect @attachment.png"), "{restored}");
+    read_available(&mut terminal, Duration::from_millis(200));
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        1,
+        "rewind must not auto-submit"
+    );
+    terminal.write_all(b" again\r").unwrap();
+    read_command_ready(&mut terminal, "FILE_REWOUND_DONE");
+    exit_with_slash(&mut child, &mut terminal);
+    server.join().unwrap();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for (index, request) in requests.iter().enumerate() {
+        assert!(
+            request["system"]
+                .to_string()
+                .contains("Mode: accept-edits.")
+        );
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "rewind should drop the previous answer");
+        let images = messages[0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|block| block["type"] == "image")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            images.len(),
+            1,
+            "file images must not also become clipboard images"
+        );
+        let image = image::load_from_memory(
+            &BASE64
+                .decode(images[0]["source"]["data"].as_str().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            image.width(),
+            2 + index as u32,
+            "file must be read again after rewind"
+        );
+        assert!(messages[0].get("local_prompt").is_none());
+        assert!(messages[0].get("permission_mode").is_none());
+    }
+}
+
+#[test]
+fn question_preview_pages_without_moving_choice_rows() {
+    let _serial = serial_terminal_test();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let preview = (0..40)
+        .map(|index| format!("    preview-line-{index:02}\n"))
+        .collect::<String>();
+    let question = serde_json::json!({
+        "questions":[{"question":"Compare these previews?", "header":"Preview", "options":[
+            {"label":"Long", "description":"Long preview", "preview":preview},
+            {"label":"Short", "description":"Short detail"}
+        ]}]
+    });
+    let response = ask_user_question_input_stream(question);
+    let server = thread::spawn(move || {
+        for body in [response, text_stream("PREVIEW_DONE")] {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let (mut child, mut terminal) =
+        spawn_terminal(&[&format!("HARNESS_BASE_URL=http://{address}")]);
+    read_command_ready(&mut terminal, "? for shortcuts");
+    terminal.write_all(b"show previews\r").unwrap();
+    let mut screen = vt100::Parser::new(30, 100, 0);
+    screen.process(read_until(&mut terminal, "preview-line-00", Duration::from_secs(5)).as_bytes());
+    screen.process(read_available(&mut terminal, Duration::from_millis(100)).as_bytes());
+    let row = |screen: &vt100::Parser| {
+        screen
+            .screen()
+            .rows(0, 100)
+            .position(|line| line.contains("1. Long"))
+            .unwrap()
+    };
+    let first_row = row(&screen);
+    assert!(screen.screen().contents().contains("    preview-line-00"));
+    terminal.write_all(b"\x1b[B").unwrap();
+    screen.process(read_until(&mut terminal, "Short detail", Duration::from_secs(3)).as_bytes());
+    assert_eq!(
+        row(&screen),
+        first_row,
+        "different detail lengths must not move choices"
+    );
+    terminal.write_all(b"\x1b[A").unwrap();
+    screen.process(read_until(&mut terminal, "preview-line-00", Duration::from_secs(3)).as_bytes());
+    terminal.write_all(b"\x1b[6~\x1b[6~\x1b[6~").unwrap();
+    screen.process(read_until(&mut terminal, "preview-line-39", Duration::from_secs(3)).as_bytes());
+    assert_eq!(row(&screen), first_row);
+    assert!(screen.screen().contents().contains("    preview-line-39"));
+    terminal.write_all(b"\r").unwrap();
+    read_command_ready(&mut terminal, "PREVIEW_DONE");
+    exit_with_slash(&mut child, &mut terminal);
+    server.join().unwrap();
 }
 
 #[test]
@@ -2249,6 +2567,8 @@ fn exercise_custom_question(multi: bool) {
     if multi {
         read_until(&mut terminal, "quoted", Duration::from_secs(3));
         terminal.write_all(b"\x1b[B\r").unwrap();
+        read_until(&mut terminal, "Review answers", Duration::from_secs(3));
+        terminal.write_all(b"\r").unwrap();
     } else {
         terminal.write_all(b"\r").unwrap();
     }
@@ -2739,7 +3059,10 @@ fn read_until(terminal: &mut File, needle: &str, timeout: Duration) -> String {
 fn read_command_ready(terminal: &mut File, needle: &str) -> String {
     let mut output = read_until(terminal, needle, Duration::from_secs(5));
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !output.contains("? for shortcuts") {
+    while !output.contains("? for shortcuts")
+        && !output.contains("Restored message draft")
+        && !output.contains("on (shift+tab to cycle)")
+    {
         assert!(
             Instant::now() < deadline,
             "composer did not return after {needle:?}: {output}"
@@ -2921,6 +3244,10 @@ fn ask_user_question_stream(multi: bool) -> String {
             "multiSelect": multi
         }]
     });
+    ask_user_question_input_stream(input)
+}
+
+fn ask_user_question_input_stream(input: serde_json::Value) -> String {
     [
         serde_json::json!({"type":"message_start","message":{
             "type":"message","role":"assistant","id":"ask-user-turn","content":[],"usage":{}
