@@ -143,6 +143,9 @@ struct OutputState {
     progress_label: String,
     progress_color: bool,
     live_output: Option<(u64, bool)>,
+    output_counter: SmoothedTokenCount,
+    last_progress_tick: Option<Instant>,
+    last_progress_tokens: u64,
     last_turn_duration: Option<Duration>,
     response_chars: usize,
     pending_stream_chars: usize,
@@ -190,6 +193,67 @@ struct ActiveToolDisplay {
     name: String,
 }
 
+const TOKEN_ANIMATION_FRAME: Duration = Duration::from_millis(20);
+const TOKEN_CATCH_UP_LIMIT: Duration = Duration::from_millis(600);
+
+/// Presentation only: the authoritative usage and request counters stay separate.
+#[derive(Default)]
+struct SmoothedTokenCount {
+    displayed: u64,
+    target: u64,
+    last_step: Option<Instant>,
+    deadline: Option<Instant>,
+}
+
+impl SmoothedTokenCount {
+    fn retarget(&mut self, target: u64, now: Instant) {
+        if target <= self.displayed {
+            self.snap(target);
+        } else {
+            self.target = target;
+            if self.deadline.is_none() {
+                self.last_step = Some(now);
+                self.deadline = Some(now + TOKEN_CATCH_UP_LIMIT);
+            }
+        }
+    }
+
+    fn snap(&mut self, target: u64) {
+        self.displayed = target;
+        self.target = target;
+        self.last_step = None;
+        self.deadline = None;
+    }
+
+    fn advance(&mut self, now: Instant) -> u64 {
+        let Some(deadline) = self.deadline else {
+            return self.displayed;
+        };
+        if now >= deadline {
+            self.snap(self.target);
+        } else if self
+            .last_step
+            .is_none_or(|at| now.saturating_duration_since(at) >= TOKEN_ANIMATION_FRAME)
+        {
+            let remaining_frames = (deadline.duration_since(now).as_millis()
+                / TOKEN_ANIMATION_FRAME.as_millis()) as u64
+                + 1;
+            let gap = self.target - self.displayed;
+            let step = if self.displayed == 0 {
+                1
+            } else {
+                gap.div_ceil(remaining_frames)
+            };
+            self.displayed += step.min(gap);
+            self.last_step = Some(now);
+            if self.displayed == self.target {
+                self.snap(self.target);
+            }
+        }
+        self.displayed
+    }
+}
+
 impl Default for OutputState {
     fn default() -> Self {
         Self {
@@ -200,6 +264,9 @@ impl Default for OutputState {
             progress_label: "Working".to_owned(),
             progress_color: false,
             live_output: None,
+            output_counter: SmoothedTokenCount::default(),
+            last_progress_tick: None,
+            last_progress_tokens: 0,
             last_turn_duration: None,
             response_chars: 0,
             pending_stream_chars: 0,
@@ -519,6 +586,9 @@ impl ConversationUi {
         state.response_chars = 0;
         state.pending_stream_chars = 0;
         state.live_output = None;
+        state.output_counter = SmoothedTokenCount::default();
+        state.last_progress_tick = None;
+        state.last_progress_tokens = 0;
         state.fullscreen_stream.clear();
         state.active_tools.clear();
         state.tool_displays.clear();
@@ -945,6 +1015,9 @@ impl ConversationUi {
             let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             if state.turn_started_at.is_some() {
                 state.live_output = Some((*output_tokens, *estimated));
+                state
+                    .output_counter
+                    .retarget(*output_tokens, Instant::now());
             }
             return;
         }
@@ -990,6 +1063,9 @@ impl ConversationUi {
                 state.response_chars = 0;
                 state.pending_stream_chars = 0;
                 state.live_output = None;
+                state.output_counter = SmoothedTokenCount::default();
+                state.last_progress_tick = None;
+                state.last_progress_tokens = 0;
                 state.progress_label = "Working".to_owned();
             }
             QueryEvent::AssistantMessage { display_text, .. } => {
@@ -999,6 +1075,11 @@ impl ConversationUi {
                     .saturating_sub(state.pending_stream_chars)
                     .saturating_add(state.pending_stream_chars.max(display_chars));
                 state.pending_stream_chars = 0;
+                let tokens = state.live_output.map_or_else(
+                    || estimated_response_tokens(state.response_chars) as u64,
+                    |(tokens, _)| tokens,
+                );
+                state.output_counter.snap(tokens);
             }
             QueryEvent::ToolStarted { id, name, .. } => {
                 state
@@ -1013,6 +1094,12 @@ impl ConversationUi {
                 state.last_turn_duration = state.turn_started_at.take().map(|at| at.elapsed());
                 state.last_turn_usage = usage.clone();
                 state.pending_stream_chars = 0;
+                let tokens = state
+                    .live_output
+                    .map_or(usage.output_tokens, |(tokens, _)| {
+                        tokens.max(usage.output_tokens)
+                    });
+                state.output_counter.snap(tokens);
             }
             QueryEvent::TurnInterrupted | QueryEvent::TurnFailed { .. } => {
                 state.active_tools.clear();
@@ -1218,20 +1305,17 @@ impl ConversationUi {
     fn start_progress(&self, generation: u64) {
         let ui = self.clone();
         std::thread::spawn(move || {
-            let frames = spinner_frames();
-            let mut frame = 1usize;
             loop {
-                std::thread::sleep(Duration::from_millis(120));
+                std::thread::sleep(TOKEN_ANIMATION_FRAME);
                 if ui.progress_epoch.load(Ordering::Acquire) != generation {
                     break;
                 }
-                ui.tick_progress(frames[frame % frames.len()], generation);
-                frame = (frame + 1) % frames.len();
+                ui.tick_progress(generation);
             }
         });
     }
 
-    fn tick_progress(&self, glyph: &str, generation: u64) {
+    fn tick_progress(&self, generation: u64) {
         if self.progress_epoch.load(Ordering::Acquire) != generation {
             return;
         }
@@ -1245,6 +1329,22 @@ impl ConversationUi {
         {
             return;
         }
+        let now = Instant::now();
+        let tokens = state.output_counter.advance(now);
+        if state.last_progress_tokens == tokens
+            && state
+                .last_progress_tick
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(120))
+        {
+            return;
+        }
+        state.last_progress_tick = Some(now);
+        state.last_progress_tokens = tokens;
+        let frames = spinner_frames();
+        let elapsed = state
+            .turn_started_at
+            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+        let glyph = frames[(elapsed.as_millis() / 120) as usize % frames.len()];
         let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns));
         let status = live_progress_status(&state, conversation_content_columns(columns));
         if state.fullscreen_guard.is_some() {
@@ -1295,6 +1395,10 @@ impl ConversationUi {
         let delta_chars = delta.chars().count();
         state.response_chars = state.response_chars.saturating_add(delta_chars);
         state.pending_stream_chars = state.pending_stream_chars.saturating_add(delta_chars);
+        if state.live_output.is_none() && state.turn_started_at.is_some() {
+            let tokens = estimated_response_tokens(state.response_chars) as u64;
+            state.output_counter.retarget(tokens, Instant::now());
+        }
         refresh_markdown_stream_columns(&mut state);
         let frame = append_bounded_fullscreen_stream(&mut state, delta);
         if state.fullscreen_guard.is_some() {
@@ -9112,7 +9216,7 @@ fn estimated_response_tokens(response_chars: usize) -> usize {
 }
 
 fn live_progress_status(state: &OutputState, width: usize) -> String {
-    let (tokens, estimated) = state
+    let (_, estimated) = state
         .live_output
         .unwrap_or((estimated_response_tokens(state.response_chars) as u64, true));
     progress_status(
@@ -9120,7 +9224,7 @@ fn live_progress_status(state: &OutputState, width: usize) -> String {
         state
             .turn_started_at
             .map_or(Duration::ZERO, |at| at.elapsed()),
-        tokens,
+        state.output_counter.displayed,
         estimated,
         width,
     )
@@ -9781,6 +9885,62 @@ mod tests {
         );
         assert_eq!(move_visual_vertical(value, 0, -1, 4), None);
         assert_eq!(move_visual_vertical(value, value.len(), 1, 4), None);
+    }
+
+    #[test]
+    fn token_animation_counts_small_batches_one_at_a_time_and_stops() {
+        let now = Instant::now();
+        let mut counter = SmoothedTokenCount::default();
+        counter.retarget(5, now);
+        counter.retarget(5, now + Duration::from_millis(5));
+        assert_eq!(counter.advance(now + Duration::from_millis(19)), 0);
+        for token in 1..=5 {
+            assert_eq!(
+                counter.advance(now + Duration::from_millis(token * 20)),
+                token
+            );
+        }
+        assert_eq!(counter.advance(now + Duration::from_secs(30)), 5);
+        counter.retarget(8, now + Duration::from_secs(31));
+        assert_eq!(
+            counter.advance(now + Duration::from_secs(31) + TOKEN_ANIMATION_FRAME),
+            6
+        );
+    }
+
+    #[test]
+    fn token_animation_bounds_backlog_without_overshoot_or_deadline_extension() {
+        let now = Instant::now();
+        let mut counter = SmoothedTokenCount::default();
+        counter.retarget(100_000, now);
+        assert_eq!(counter.advance(now + TOKEN_ANIMATION_FRAME), 1);
+        let mut previous = 1;
+        for frame in 2..=30 {
+            let at = now + Duration::from_millis(frame * 20);
+            counter.retarget(100_000 + frame, at);
+            let shown = counter.advance(at);
+            assert!((previous..=100_000 + frame).contains(&shown));
+            previous = shown;
+        }
+        assert_eq!(previous, 100_030);
+        counter.retarget(7, now + Duration::from_secs(1));
+        assert_eq!(
+            counter.displayed, 7,
+            "downward usage correction must apply immediately"
+        );
+        counter.retarget(u64::MAX, now + Duration::from_secs(2));
+        assert_eq!(counter.advance(now + Duration::from_secs(3)), u64::MAX);
+    }
+
+    #[test]
+    fn token_animation_completion_skips_the_remaining_animation() {
+        let now = Instant::now();
+        let mut counter = SmoothedTokenCount::default();
+        counter.retarget(30, now);
+        assert_eq!(counter.advance(now + TOKEN_ANIMATION_FRAME), 1);
+        counter.snap(77);
+        assert_eq!(counter.advance(now + TOKEN_CATCH_UP_LIMIT), 77);
+        assert!(counter.deadline.is_none());
     }
 
     #[test]

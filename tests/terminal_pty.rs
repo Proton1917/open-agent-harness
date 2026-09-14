@@ -584,6 +584,90 @@ fn resume_discovery_uses_the_session_directory_and_restores_each_saved_cwd() {
 }
 
 #[test]
+fn token_display_smooths_a_received_batch_and_finishes_with_reported_usage() {
+    use serde_json::{Value, json};
+    let _serial = serial_terminal_test();
+    for fullscreen in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release, gate) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let send = |stream: &mut std::net::TcpStream, events: Vec<Value>| {
+                for event in events {
+                    write!(stream, "data: {event}\n\n").unwrap();
+                }
+                stream.flush().unwrap();
+            };
+            send(
+                &mut stream,
+                vec![
+                    json!({"type":"message_start","message":{"type":"message","role":"assistant","id":"smooth","content":[],"usage":{"input_tokens":10,"output_tokens":0}}}),
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"abcdefghijabcdefghij"}}),
+                ],
+            );
+            gate.recv_timeout(Duration::from_secs(8)).unwrap();
+            send(
+                &mut stream,
+                vec![
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" more streamed text"}}),
+                    json!({"type":"content_block_stop","index":0}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":77}}),
+                    json!({"type":"message_stop"}),
+                ],
+            );
+        });
+        let (mut child, mut terminal) =
+            spawn_terminal(&[&format!("HARNESS_BASE_URL=http://{address}")]);
+        let mut screen = vt100::Parser::new(30, 100, 0);
+        screen.process(read_command_ready(&mut terminal, "? for shortcuts").as_bytes());
+        if fullscreen {
+            terminal.write_all(b"/tui fullscreen\r").unwrap();
+            screen.process(read_command_ready(&mut terminal, "TUI mode: fullscreen").as_bytes());
+        }
+        terminal.write_all(b"smooth the received batch\r").unwrap();
+        let output = read_until(&mut terminal, "↓ 5 tokens", Duration::from_secs(5));
+        let mut after = 0;
+        for token in 1..=5 {
+            let needle = format!("↓ {token} tokens");
+            let index = output[after..].find(&needle).unwrap_or_else(|| {
+                panic!("missing intermediate count {token}, fullscreen={fullscreen}: {output}")
+            });
+            after += index + needle.len();
+        }
+        screen.process(output.as_bytes());
+        assert!(screen.screen().contents().contains("↓ 5 tokens"));
+        let quiet = read_available(&mut terminal, Duration::from_millis(400));
+        let counts = quiet
+            .split("↓ ")
+            .skip(1)
+            .map(|rest| {
+                rest.split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            counts.len() >= 2 && counts.iter().all(|count| *count == 5),
+            "waiting must not invent tokens: {quiet}"
+        );
+        release.send(()).unwrap();
+        read_command_ready(&mut terminal, "↓ 77 tokens");
+        exit_with_slash(&mut child, &mut terminal);
+        server.join().unwrap();
+    }
+}
+
+#[test]
 fn live_output_counts_reasoning_and_tool_arguments_and_survives_every_phase() {
     use serde_json::{Value, json};
     let _serial = serial_terminal_test();

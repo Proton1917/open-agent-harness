@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Smooth the live token display separately from authoritative usage. Small batches increment one token per animation frame; larger bursts catch up within 600 ms without exceeding the received count. Corrected lower counts and completed responses reconcile immediately, and quiet periods stop changing the number. Inline and fullscreen PTY tests verify the visible 1–5 sequence, waiting behavior and final provider usage.
+
 - Keep live output progress throughout text streaming, tool execution, request boundaries and modal return in inline/fullscreen terminals. A single clock per turn refreshes elapsed time, and content frames restore the status before the composer is drawn. Numeric protocol progress counts text, tool arguments and received reasoning text, reconciles cumulative usage snapshots without double-counting, and retains totals across tool rounds. Estimates are marked `est.`; tool wait time never fabricates output tokens. The completed-turn footer retains the accumulated count and reserves space for it in narrow terminals. Added delayed real-PTY coverage for both terminal modes and protocol regressions for Messages, Chat Completions and Responses.
 
 - Preserve a nonempty draft on the first idle Escape; a second Escape within the existing interval clears it. Empty-input rewind and `/rewind` now share checkpoint and restore-scope selection, initially select the current state, and restore the chosen text/images as an unsent editable draft. Preview and files-only operations leave the composer/history state alone.
