@@ -141,6 +141,8 @@ struct OutputState {
     status_below_assistant: bool,
     turn_started_at: Option<Instant>,
     progress_label: String,
+    progress_color: bool,
+    live_output: Option<(u64, bool)>,
     last_turn_duration: Option<Duration>,
     response_chars: usize,
     pending_stream_chars: usize,
@@ -196,6 +198,8 @@ impl Default for OutputState {
             status_below_assistant: false,
             turn_started_at: None,
             progress_label: "Working".to_owned(),
+            progress_color: false,
+            live_output: None,
             last_turn_duration: None,
             response_chars: 0,
             pending_stream_chars: 0,
@@ -227,7 +231,6 @@ impl Default for OutputState {
 #[derive(Clone)]
 struct ActiveFullscreenHandle {
     state: Weak<Mutex<OutputState>>,
-    progress_epoch: Weak<AtomicU64>,
 }
 
 fn active_fullscreen_slot() -> &'static Mutex<Option<ActiveFullscreenHandle>> {
@@ -313,9 +316,6 @@ impl ActiveFullscreenSuspendGuard {
                 restore: false,
             });
         };
-        if let Some(epoch) = handle.progress_epoch.upgrade() {
-            epoch.fetch_add(1, Ordering::AcqRel);
-        }
         let Some(state) = handle.state.upgrade() else {
             return Ok(Self {
                 state: Weak::new(),
@@ -326,6 +326,10 @@ impl ActiveFullscreenSuspendGuard {
             let mut state = state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Cover the screen transition as well as the dialog itself. The
+            // per-turn clock must not paint between alternate-screen guards.
+            state.active_turn_input_modal_depth =
+                state.active_turn_input_modal_depth.saturating_add(1);
             state.last_fullscreen_frame = None;
             state.fullscreen_guard.take().is_some()
         };
@@ -338,16 +342,14 @@ impl ActiveFullscreenSuspendGuard {
 
 impl Drop for ActiveFullscreenSuspendGuard {
     fn drop(&mut self) {
-        if !self.restore {
-            return;
-        }
         let Some(state) = self.state.upgrade() else {
             return;
         };
         let mut state = state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.fullscreen_guard.is_none() {
+        state.active_turn_input_modal_depth = state.active_turn_input_modal_depth.saturating_sub(1);
+        if self.restore && state.fullscreen_guard.is_none() {
             if let Ok(guard) = AlternateScreenGuard::enter() {
                 state.fullscreen_guard = Some(guard);
                 state.last_fullscreen_frame = None;
@@ -393,7 +395,6 @@ impl ConversationUi {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ActiveFullscreenHandle {
             state: Arc::downgrade(&ui.inner),
-            progress_epoch: Arc::downgrade(&ui.progress_epoch),
         });
         ui
     }
@@ -425,16 +426,18 @@ impl ConversationUi {
             .verbose = enabled;
     }
 
-    fn footer_token_usage(&self) -> Option<u64> {
+    fn footer_token_usage(&self) -> Option<(u64, bool)> {
         let state = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.last_turn_duration.map(|_| {
-            if state.last_turn_usage.output_tokens > 0 {
-                state.last_turn_usage.output_tokens
+            if let Some((tokens, estimated)) = state.live_output {
+                (tokens.max(state.last_turn_usage.output_tokens), estimated)
+            } else if state.last_turn_usage.output_tokens > 0 {
+                (state.last_turn_usage.output_tokens, false)
             } else {
-                estimated_response_tokens(state.response_chars) as u64
+                (estimated_response_tokens(state.response_chars) as u64, true)
             }
         })
     }
@@ -515,6 +518,7 @@ impl ConversationUi {
         state.last_turn_usage = SessionUsage::default();
         state.response_chars = 0;
         state.pending_stream_chars = 0;
+        state.live_output = None;
         state.fullscreen_stream.clear();
         state.active_tools.clear();
         state.tool_displays.clear();
@@ -933,10 +937,31 @@ impl ConversationUi {
     }
 
     pub fn event(&self, event: &QueryEvent) {
-        let generation = self
-            .progress_epoch
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1);
+        if let QueryEvent::OutputProgress {
+            output_tokens,
+            estimated,
+        } = event
+        {
+            let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            if state.turn_started_at.is_some() {
+                state.live_output = Some((*output_tokens, *estimated));
+            }
+            return;
+        }
+        let start_progress = matches!(event, QueryEvent::TurnStarted) && self.interactive();
+        let generation = if matches!(
+            event,
+            QueryEvent::TurnStarted
+                | QueryEvent::TurnFinished { .. }
+                | QueryEvent::TurnInterrupted
+                | QueryEvent::TurnFailed { .. }
+        ) {
+            self.progress_epoch
+                .fetch_add(1, Ordering::AcqRel)
+                .saturating_add(1)
+        } else {
+            self.progress_epoch.load(Ordering::Acquire)
+        };
         let mut progress_label = match event {
             QueryEvent::RequestStarted { round: 1 } => Some("Working".to_owned()),
             QueryEvent::RequestStarted { round } => Some(format!("Continuing · round {round}")),
@@ -957,12 +982,15 @@ impl ConversationUi {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.progress_color = self.color;
         match event {
             QueryEvent::TurnStarted => {
                 state.turn_started_at = Some(Instant::now());
                 state.last_turn_duration = None;
                 state.response_chars = 0;
                 state.pending_stream_chars = 0;
+                state.live_output = None;
+                state.progress_label = "Working".to_owned();
             }
             QueryEvent::AssistantMessage { display_text, .. } => {
                 let display_chars = display_text.chars().count();
@@ -1015,27 +1043,20 @@ impl ConversationUi {
         if state.fullscreen_guard.is_some() {
             let _ = render_fullscreen_locked(&mut state, None);
             drop(state);
-            if let Some(label) = progress_label.filter(|_| self.interactive()) {
-                self.start_progress(label, generation);
+            if start_progress {
+                self.start_progress(generation);
             }
             return;
         }
         let mut out = new_inline_frame();
         let _ = suspend_inline_active_turn_input(&mut out, &mut state);
         match event {
+            QueryEvent::OutputProgress { .. } => unreachable!("numeric progress handled above"),
             QueryEvent::TurnStarted => {
                 clear_status(&mut out, &mut state);
             }
-            QueryEvent::RequestStarted { round } => {
+            QueryEvent::RequestStarted { .. } => {
                 clear_status(&mut out, &mut state);
-                let label = if *round == 1 {
-                    "Working…".to_owned()
-                } else {
-                    format!("Continuing · round {round}…")
-                };
-                let _ = styled_status(&mut out, self.color, &label);
-                state.status_open = true;
-                state.status_below_assistant = false;
             }
             QueryEvent::RequestRetry {
                 attempt,
@@ -1050,9 +1071,7 @@ impl ConversationUi {
                     *delay_ms as f64 / 1000.0,
                     single_line(reason, 80)
                 );
-                let _ = styled_status(&mut out, self.color, &label);
-                state.status_open = true;
-                state.status_below_assistant = false;
+                state.progress_label = label;
             }
             QueryEvent::AssistantMessage { .. } => {
                 clear_status(&mut out, &mut state);
@@ -1125,9 +1144,6 @@ impl ConversationUi {
             QueryEvent::CompactStarted { .. } => {
                 clear_status(&mut out, &mut state);
                 close_assistant(&mut out, &mut state);
-                let _ = styled_status(&mut out, self.color, "Compressing context…");
-                state.status_open = true;
-                state.status_below_assistant = false;
             }
             QueryEvent::CompactFinished {
                 before_tokens,
@@ -1194,9 +1210,12 @@ impl ConversationUi {
         let _ = resume_inline_active_turn_input(&mut out, &mut state);
         let _ = flush_inline_frame(out);
         drop(state);
+        if start_progress {
+            self.start_progress(generation);
+        }
     }
 
-    fn start_progress(&self, label: String, generation: u64) {
+    fn start_progress(&self, generation: u64) {
         let ui = self.clone();
         std::thread::spawn(move || {
             let frames = spinner_frames();
@@ -1206,13 +1225,13 @@ impl ConversationUi {
                 if ui.progress_epoch.load(Ordering::Acquire) != generation {
                     break;
                 }
-                ui.tick_progress(&label, frames[frame % frames.len()], generation);
+                ui.tick_progress(frames[frame % frames.len()], generation);
                 frame = (frame + 1) % frames.len();
             }
         });
     }
 
-    fn tick_progress(&self, label: &str, glyph: &str, generation: u64) {
+    fn tick_progress(&self, glyph: &str, generation: u64) {
         if self.progress_epoch.load(Ordering::Acquire) != generation {
             return;
         }
@@ -1220,20 +1239,14 @@ impl ConversationUi {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.progress_epoch.load(Ordering::Acquire) != generation {
+        if self.progress_epoch.load(Ordering::Acquire) != generation
+            || state.turn_started_at.is_none()
+            || state.active_turn_input_modal_depth > 0
+        {
             return;
         }
-        let elapsed = state
-            .turn_started_at
-            .map_or(Duration::ZERO, |started| started.elapsed());
-        let estimated_tokens = estimated_response_tokens(state.response_chars);
         let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns));
-        let status = progress_status(
-            label,
-            elapsed,
-            estimated_tokens,
-            conversation_content_columns(columns),
-        );
+        let status = live_progress_status(&state, conversation_content_columns(columns));
         if state.fullscreen_guard.is_some() {
             state
                 .fullscreen
@@ -1274,28 +1287,6 @@ impl ConversationUi {
         let _ = flush_inline_frame(out);
     }
 
-    fn tick_inline_progress(&self) {
-        let (label, frame) = {
-            let state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            let Some(started) = state.turn_started_at else {
-                return;
-            };
-            if state.fullscreen_guard.is_some() || state.active_turn_input_modal_depth > 0 {
-                return;
-            }
-            (
-                state.progress_label.clone(),
-                (started.elapsed().as_millis() / 120) as usize,
-            )
-        };
-        let frames = spinner_frames();
-        self.tick_progress(
-            &label,
-            frames[frame % frames.len()],
-            self.progress_epoch.load(Ordering::Acquire),
-        );
-    }
-
     pub fn text_delta(&self, delta: &str) {
         let mut state = self
             .inner
@@ -1310,7 +1301,6 @@ impl ConversationUi {
             let _ = render_fullscreen_locked(&mut state, None);
             return;
         }
-        self.progress_epoch.fetch_add(1, Ordering::AcqRel);
         let mut out = new_inline_frame();
         let _ = suspend_inline_active_turn_input(&mut out, &mut state);
         clear_status(&mut out, &mut state);
@@ -1363,7 +1353,6 @@ impl ConversationUi {
         if text.is_empty() {
             return Ok(());
         }
-        self.progress_epoch.fetch_add(1, Ordering::AcqRel);
         let mut state = self
             .inner
             .lock()
@@ -1414,6 +1403,14 @@ impl ConversationUi {
 
 fn render_fullscreen_locked(state: &mut OutputState, composer: Option<&[u8]>) -> Result<()> {
     let (columns, rows) = terminal::size().unwrap_or((80, 24));
+    if let Some(started) = state.turn_started_at {
+        let frames = spinner_frames();
+        let glyph = frames[(started.elapsed().as_millis() / 120) as usize % frames.len()];
+        state.fullscreen.set_status(Some(&format!(
+            "{glyph} {}",
+            live_progress_status(state, conversation_content_columns(usize::from(columns)))
+        )));
+    }
     state.fullscreen.resize(rows, columns);
     state
         .fullscreen
@@ -1582,6 +1579,7 @@ fn resume_inline_active_turn_input(
     out: &mut impl Write,
     state: &mut OutputState,
 ) -> io::Result<()> {
+    ensure_inline_progress(out, state)?;
     if state.active_turn_input.is_none()
         || state.active_turn_input_modal_depth > 0
         || state.active_turn_input_inline_drawn
@@ -1591,6 +1589,29 @@ fn resume_inline_active_turn_input(
     queue!(out, Print(RAW_LINE_END))?;
     state.active_turn_input_inline_drawn = true;
     draw_inline_active_turn_input(out, state)
+}
+
+fn ensure_inline_progress(out: &mut impl Write, state: &mut OutputState) -> io::Result<()> {
+    let Some(started) = state.turn_started_at else {
+        return Ok(());
+    };
+    if state.status_open
+        || state.fullscreen_guard.is_some()
+        || state.active_turn_input_modal_depth > 0
+    {
+        return Ok(());
+    }
+    let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns));
+    let status = live_progress_status(state, conversation_content_columns(columns));
+    let frames = spinner_frames();
+    let glyph = frames[(started.elapsed().as_millis() / 120) as usize % frames.len()];
+    if state.assistant_open {
+        queue!(out, Print(RAW_LINE_END))?;
+    }
+    styled_status_frame(out, state.progress_color, glyph, &status)?;
+    state.status_open = true;
+    state.status_below_assistant = state.assistant_open;
+    Ok(())
 }
 
 fn suspend_active_turn_input_for_modal(state: &mut OutputState) {
@@ -1675,6 +1696,7 @@ fn append_bounded_fullscreen_stream(
 
 fn apply_fullscreen_event(state: &mut OutputState, event: &QueryEvent) {
     match event {
+        QueryEvent::OutputProgress { .. } => {}
         QueryEvent::TurnStarted => {
             finish_fullscreen_stream(state);
             state.fullscreen.set_status(None);
@@ -2369,7 +2391,6 @@ pub struct ActiveTurnInput {
     hint: String,
     fullscreen_wheel_epoch: Instant,
     active: bool,
-    last_progress_tick: Instant,
 }
 
 impl ActiveTurnInput {
@@ -2399,7 +2420,6 @@ impl ActiveTurnInput {
             hint: "esc to interrupt".to_owned(),
             fullscreen_wheel_epoch: Instant::now(),
             active: true,
-            last_progress_tick: Instant::now(),
         };
         if let Err(error) = input.redraw() {
             let _ = input.finish();
@@ -2418,10 +2438,6 @@ impl ActiveTurnInput {
         };
         for _ in 0..32 {
             if !event::poll(Duration::ZERO)? {
-                if self.last_progress_tick.elapsed() >= Duration::from_millis(120) {
-                    self.ui.tick_inline_progress();
-                    self.last_progress_tick = Instant::now();
-                }
                 return Ok(None);
             }
             let event = event::read()?;
@@ -7448,7 +7464,7 @@ struct InputRenderState<'a> {
     task_count: usize,
     status_line: Option<&'a str>,
     prompt_suggestion: Option<&'a str>,
-    token_usage: Option<u64>,
+    token_usage: Option<(u64, bool)>,
     theme: ThemePreset,
     vim_mode: Option<VimMode>,
     vim_selection: Option<(usize, usize, bool)>,
@@ -9006,10 +9022,6 @@ fn close_assistant(out: &mut impl Write, state: &mut OutputState) {
     }
 }
 
-fn styled_status(out: &mut impl Write, color: bool, label: &str) -> io::Result<()> {
-    styled_status_frame(out, color, spinner_frames()[0], label)
-}
-
 fn styled_status_frame(
     out: &mut impl Write,
     color: bool,
@@ -9075,16 +9087,20 @@ fn single_line(value: &str, limit: usize) -> String {
     visible_line(&sanitize_inline(&collapsed), limit)
 }
 
-fn prompt_footer_line(left: &str, token_usage: Option<u64>, width: usize) -> String {
-    let Some(tokens) = token_usage else {
+fn prompt_footer_line(left: &str, token_usage: Option<(u64, bool)>, width: usize) -> String {
+    let Some((tokens, estimated)) = token_usage else {
         return visible_line(left, width);
     };
-    let right = format!("↓ {tokens} tokens");
-    let left_width = UnicodeWidthStr::width(left);
+    let right = format!("↓ {tokens} tokens{}", if estimated { " est." } else { "" });
     let right_width = UnicodeWidthStr::width(right.as_str());
-    if left_width.saturating_add(right_width).saturating_add(1) > width {
-        return visible_line(&format!("{left} · {right}"), width);
+    if right_width >= width {
+        return visible_line(
+            &format!("↓ {}{tokens} tokens", if estimated { "~" } else { "" }),
+            width,
+        );
     }
+    let left = visible_line(left, width.saturating_sub(right_width + 1));
+    let left_width = UnicodeWidthStr::width(left.as_str());
     format!(
         "{left}{}{right}",
         " ".repeat(width.saturating_sub(left_width + right_width))
@@ -9095,14 +9111,39 @@ fn estimated_response_tokens(response_chars: usize) -> usize {
     response_chars.saturating_add(2) / 4
 }
 
-fn progress_status(label: &str, elapsed: Duration, tokens: usize, width: usize) -> String {
+fn live_progress_status(state: &OutputState, width: usize) -> String {
+    let (tokens, estimated) = state
+        .live_output
+        .unwrap_or((estimated_response_tokens(state.response_chars) as u64, true));
+    progress_status(
+        &state.progress_label,
+        state
+            .turn_started_at
+            .map_or(Duration::ZERO, |at| at.elapsed()),
+        tokens,
+        estimated,
+        width,
+    )
+}
+
+fn progress_status(
+    label: &str,
+    elapsed: Duration,
+    tokens: u64,
+    estimated: bool,
+    width: usize,
+) -> String {
     let metrics = format!(
-        "({} · ↓ {tokens} tokens)",
-        format_duration(elapsed.as_millis())
+        "({} · ↓ {tokens} tokens{})",
+        format_duration(elapsed.as_millis()),
+        if estimated { " est." } else { "" }
     );
     let metrics_width = UnicodeWidthStr::width(metrics.as_str());
     if metrics_width >= width {
-        return visible_line(&format!("↓ {tokens} tokens"), width);
+        return visible_line(
+            &format!("↓ {}{tokens} tokens", if estimated { "~" } else { "" }),
+            width,
+        );
     }
     let label_width = width.saturating_sub(metrics_width + 1);
     if label_width == 0 {
@@ -9495,7 +9536,6 @@ mod tests {
             hint: String::new(),
             fullscreen_wheel_epoch: Instant::now(),
             active: false,
-            last_progress_tick: Instant::now(),
         };
         assert_eq!(input.poll().unwrap(), None);
         assert_eq!(input.buffer, "draft");
@@ -9751,20 +9791,23 @@ mod tests {
         assert_eq!(estimated_response_tokens(6), 2);
         assert_eq!(estimated_response_tokens(40), 10);
 
-        let footer = prompt_footer_line("  ? for shortcuts", Some(7), 40);
+        let footer = prompt_footer_line("  ? for shortcuts", Some((7, false)), 40);
         assert!(footer.starts_with("  ? for shortcuts"), "{footer:?}");
         assert!(footer.ends_with("↓ 7 tokens"), "{footer:?}");
         assert_eq!(UnicodeWidthStr::width(footer.as_str()), 40);
 
-        let narrow = prompt_footer_line("  ? for shortcuts", Some(123), 20);
+        let narrow = prompt_footer_line("  ? for shortcuts", Some((123, false)), 20);
         assert_eq!(UnicodeWidthStr::width(narrow.as_str()), 20);
-        assert!(narrow.contains("tokens") || narrow.ends_with('…'));
+        assert!(narrow.ends_with("↓ 123 tokens"), "{narrow}");
+        let estimated = prompt_footer_line("A long mode hint", Some((900, true)), 24);
+        assert!(estimated.ends_with("↓ 900 tokens est."), "{estimated}");
 
         for width in [18, 24, 40, 80] {
             let status = progress_status(
                 "Running several tools with long names",
                 Duration::from_secs(7),
                 175,
+                false,
                 width,
             );
             assert!(status.contains("↓ 175 tokens"), "{status:?}");

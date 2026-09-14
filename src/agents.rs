@@ -2549,6 +2549,7 @@ fn agent_progress_sink(
             metrics.observe_tool(name);
         }
         let next = match event {
+            QueryEvent::OutputProgress { .. } => return,
             QueryEvent::TurnStarted => "Starting delegated turn".to_owned(),
             QueryEvent::RequestStarted { round } => format!("Requesting model round {round}"),
             QueryEvent::RequestRetry {

@@ -584,6 +584,210 @@ fn resume_discovery_uses_the_session_directory_and_restores_each_saved_cwd() {
 }
 
 #[test]
+fn live_output_counts_reasoning_and_tool_arguments_and_survives_every_phase() {
+    use serde_json::{Value, json};
+    let _serial = serial_terminal_test();
+    for fullscreen in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (advance, gate) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let send = |stream: &mut std::net::TcpStream, events: Vec<Value>| {
+                for event in events {
+                    write!(stream, "data: {event}\n\n").unwrap();
+                }
+                stream.flush().unwrap();
+            };
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+            )
+            .unwrap();
+            send(
+                &mut stream,
+                vec![
+                    json!({"type":"message_start","message":{"type":"message","role":"assistant","id":"count-tool","content":[],"usage":{"input_tokens":30,"output_tokens":1}}}),
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"r".repeat(80)}}),
+                ],
+            );
+            gate.recv_timeout(Duration::from_secs(8)).unwrap();
+            send(
+                &mut stream,
+                vec![
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"opaque-signature-must-not-count".repeat(30)}}),
+                    json!({"type":"content_block_stop","index":0}),
+                    json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"count-bash","name":"Bash","input":{}}}),
+                    json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":format!("{{\"command\":\"sleep 0.3; printf LIVE_TOOL_DONE\",\"description\":\"{}", "x".repeat(80))}}),
+                ],
+            );
+            gate.recv_timeout(Duration::from_secs(8)).unwrap();
+            send(
+                &mut stream,
+                vec![
+                    json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":format!("{}\"}}", "x".repeat(80))}}),
+                ],
+            );
+            gate.recv_timeout(Duration::from_secs(8)).unwrap();
+            send(
+                &mut stream,
+                vec![
+                    json!({"type":"content_block_stop","index":1}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":900}}),
+                    json!({"type":"message_stop"}),
+                ],
+            );
+            drop(stream);
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request(&mut stream);
+            assert!(request.contains("LIVE_TOOL_DONE"));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+            )
+            .unwrap();
+            send(
+                &mut stream,
+                vec![
+                    json!({"type":"message_start","message":{"type":"message","role":"assistant","id":"count-text","content":[],"usage":{"input_tokens":50,"output_tokens":0}}}),
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"VISIBLE1234"}}),
+                ],
+            );
+            gate.recv_timeout(Duration::from_secs(8)).unwrap();
+            for index in 0..6 {
+                send(
+                    &mut stream,
+                    vec![
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":format!(" piece{index}")}}),
+                    ],
+                );
+                gate.recv_timeout(Duration::from_secs(8)).unwrap();
+            }
+            send(
+                &mut stream,
+                vec![
+                    json!({"type":"content_block_stop","index":0}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":17}}),
+                    json!({"type":"message_stop"}),
+                ],
+            );
+        });
+        let (mut child, mut terminal) = spawn_terminal_with_args(
+            &[&format!("HARNESS_BASE_URL=http://{address}")],
+            &["--permission-mode", "bypass-permissions"],
+        );
+        let mut screen = vt100::Parser::new(30, 100, 0);
+        screen.process(read_command_ready(&mut terminal, "bypass permissions on").as_bytes());
+        if fullscreen {
+            terminal.write_all(b"/tui fullscreen\r").unwrap();
+            screen.process(read_command_ready(&mut terminal, "TUI mode: fullscreen").as_bytes());
+        }
+        terminal.write_all(b"count all generated output\r").unwrap();
+        let first = read_until(&mut terminal, "↓ 21 tokens", Duration::from_secs(5));
+        assert!(
+            !first.contains(&"r".repeat(40)),
+            "private reasoning leaked into terminal"
+        );
+        screen.process(first.as_bytes());
+        let count = |screen: &vt100::Parser| {
+            let visible = screen.screen().contents();
+            let values = visible
+                .lines()
+                .filter_map(|line| {
+                    line.split_once("↓ ").map(|(_, rest)| {
+                        rest.split_whitespace()
+                            .next()
+                            .unwrap()
+                            .parse::<u64>()
+                            .unwrap()
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                values.len(),
+                1,
+                "one continuous status row required: {visible}"
+            );
+            values[0]
+        };
+        assert_eq!(count(&screen), 21);
+        advance.send(()).unwrap();
+        screen.process(read_available(&mut terminal, Duration::from_millis(350)).as_bytes());
+        let partial = count(&screen);
+        assert!(
+            partial > 21 && partial < 100,
+            "arguments missing or signature counted: {partial}"
+        );
+        advance.send(()).unwrap();
+        screen.process(read_available(&mut terminal, Duration::from_millis(350)).as_bytes());
+        assert!(
+            count(&screen) > partial,
+            "tool argument deltas must update output count"
+        );
+        advance.send(()).unwrap();
+        screen.process(
+            read_until(&mut terminal, "Running 1 tool", Duration::from_secs(5)).as_bytes(),
+        );
+        assert_eq!(
+            count(&screen),
+            900,
+            "provider usage must reconcile before tool execution"
+        );
+        screen.process(read_until(&mut terminal, "VISIBLE1234", Duration::from_secs(5)).as_bytes());
+        assert!(count(&screen) >= 900, "text redraw removed the status row");
+        let quiet = read_available(&mut terminal, Duration::from_millis(450));
+        screen.process(quiet.as_bytes());
+        assert_eq!(
+            count(&screen),
+            903,
+            "completed requests must accumulate with current output"
+        );
+        assert!(
+            quiet.matches("tokens").count() >= 2,
+            "clock stopped during a quiet stream"
+        );
+        terminal.write_all(b"\x0f").unwrap();
+        screen.process(
+            read_until(&mut terminal, "transcript all", Duration::from_secs(3)).as_bytes(),
+        );
+        let modal = read_available(&mut terminal, Duration::from_millis(250));
+        screen.process(modal.as_bytes());
+        assert!(
+            !modal.contains("Continuing"),
+            "background clock repainted over the transcript"
+        );
+        terminal.write_all(b"\x0f").unwrap();
+        screen.process(
+            read_until(&mut terminal, "esc to interrupt", Duration::from_secs(3)).as_bytes(),
+        );
+        screen.process(read_available(&mut terminal, Duration::from_millis(250)).as_bytes());
+        assert_eq!(count(&screen), 903, "modal return lost live progress");
+        for index in 0..6 {
+            advance.send(()).unwrap();
+            screen.process(
+                read_until(
+                    &mut terminal,
+                    &format!("piece{index}"),
+                    Duration::from_secs(3),
+                )
+                .as_bytes(),
+            );
+            assert!(
+                count(&screen) >= 903,
+                "status missing immediately after a text delta"
+            );
+        }
+        advance.send(()).unwrap();
+        read_command_ready(&mut terminal, "↓ 917 tokens");
+        exit_with_slash(&mut child, &mut terminal);
+        server.join().unwrap();
+    }
+}
+
+#[test]
 fn streamed_response_reflows_in_place_and_reconciles_exact_output_usage() {
     let _serial = serial_terminal_test();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -11,7 +11,7 @@ use crate::{
     agents::{
         AgentRegistryFilter, AgentRuntime, AgentTaskEventSink, AgentToolPolicy, CustomAgentCatalog,
     },
-    api::{ApiRetryEvent, ModelClient, is_size_rejection},
+    api::{ApiOutputProgress, ApiRetryEvent, ModelClient, is_size_rejection},
     compact::{CompactConfig, CompactStats, compact_prompt, continuation_message},
     context_inspection::ContextUsageReport,
     file_history::{CheckpointBoundary, DiffStats, RewindReport},
@@ -69,6 +69,11 @@ impl CompactTrigger {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryEvent {
     TurnStarted,
+    /// Numeric output-only progress for this turn. No private content is exposed.
+    OutputProgress {
+        output_tokens: u64,
+        estimated: bool,
+    },
     RequestStarted {
         round: usize,
     },
@@ -1218,6 +1223,7 @@ impl QueryEngine {
         let mut start = self.messages.len();
         self.messages.push(pending);
 
+        let mut completed_output = ApiOutputProgress::default();
         for round in 0..self.max_tool_rounds {
             let external_file_context = self.tool_context.poll_external_file_changes().await?;
             self.tool_context
@@ -1347,7 +1353,23 @@ impl QueryEngine {
                     } else {
                         Some(&capture)
                     };
-                let active_client = self.client_for_model(&active_model);
+                let mut active_client = self.client_for_model(&active_model);
+                let request_output = Arc::new(Mutex::new(ApiOutputProgress::default()));
+                let output_snapshot = Arc::clone(&request_output);
+                let event_sink = self.event_sink.clone();
+                active_client.set_output_progress_sink(Some(Arc::new(move |progress| {
+                    *output_snapshot
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) = progress;
+                    if let Some(sink) = &event_sink {
+                        sink(&QueryEvent::OutputProgress {
+                            output_tokens: completed_output
+                                .output_tokens
+                                .saturating_add(progress.output_tokens),
+                            estimated: completed_output.estimated || progress.estimated,
+                        });
+                    }
+                })));
                 match active_client
                     .messages(
                         &active_model,
@@ -1359,7 +1381,16 @@ impl QueryEngine {
                     )
                     .await
                 {
-                    Ok(result) => break result,
+                    Ok(result) => {
+                        let progress = *request_output
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        completed_output.output_tokens = completed_output
+                            .output_tokens
+                            .saturating_add(progress.output_tokens);
+                        completed_output.estimated |= progress.estimated;
+                        break result;
+                    }
                     Err(error)
                         if !reactive_compaction_attempted
                             && self.compact_config.enabled

@@ -173,6 +173,8 @@ The fixed tools above are the floor, not a ceiling. A bounded `ToolSearch` regis
 
 Interactive shortcuts have executable behavior: `?` opens help from an empty prompt; double Escape within 800 ms opens rewind; double Ctrl-C (or Ctrl-D) at idle exits. A single Ctrl-C clears an input draft or interrupts active work. `Ctrl-O` expands retained tool output during or after a turn and toggles back. Shift-Tab updates actual session permissions immediately, and Shift-Escape returns to default permissions, including when the session starts in Plan mode. `/diff` reports changes **since** a checkpoint; rewind previews report changes needed to **restore** it. AskUserQuestion supports grapheme-safe Other cursor editing, retained multi-question navigation, final review for multi-question/multi-select answers, pageable previews, and stable choice rows when descriptions vary in length. Cancellation preserves the session.
 
+The active status line stays visible across streamed text, tool execution and request boundaries, and resumes after closing a dialog. `↓ N tokens est.` is a live output estimate from decoded text, tool arguments and received reasoning text; provider usage replaces the estimate and request totals accumulate across tool rounds. The timer continues during waits, while the token count changes only when new output or usage arrives.
+
 Double Escape and `/rewind` share checkpoint and restore-scope selection, initially selecting `(current)`. Conversation restoration returns the chosen text and clipboard images as an unsent editable draft. Skill and file references expand again when submitted, without duplicating file-origin images. New history records retain the permission mode and Plan return mode at turn acceptance; rewind restores them only when authorized in the current session. Preview and files-only restores leave conversation permissions and drafts alone. Legacy records without mode metadata retain the current mode.
 
 Trusted settings can import standard workflows from arbitrary local files, packages, or nested collections without recompiling:
@@ -523,6 +525,8 @@ OpenRouter Responses 使用 `/api/v1/responses` 和 `HARNESS_API_FORMAT=response
 - Hook 覆盖单个工具与 whole batch、user prompt expansion、只改变显示而不改 transcript/model result 的 final message transform、权限请求/拒绝、notification、session、root stop/failure feedback、task、teammate 完成/空闲、subagent、指令加载/文件变化、压缩、worktree 与 cwd 变化。`FileChanged` 的静态 matcher 与 hook 返回的绝对 `watchPaths` 会进入有路径、深度、entry、hash 和事件上限且不跟随 symlink 的请求边界 watcher；首次或 watch set 变化只建基线，harness 自己已确认的文件写入不会重复触发。Action 可运行有界 command，或调用已连接 MCP server 上通过 schema 校验的 tool；插值、时间、输出、async 并发和清理都有上限。Root 与 scoped hook 共用同一 async capacity、task registry、observer sequence 和 finalize 状态，丢弃 scope 或结束 session 都不会放走 detached hook。Hook 仍只能来自可信 settings/plugin，只能在公开边界阻止或改写。
 
 交互快捷键与实际操作对应：空输入时 `?` 打开帮助；800 毫秒内双 Esc 打开 rewind，空闲时双 Ctrl-C/Ctrl-D 退出；单次 Ctrl-C 清空输入或中断当前任务。Ctrl-O 在运行中和结束后都能展开保留的工具输出，再按一次返回。Shift-Tab 立即更新实际权限，Shift-Esc 返回 default，包括直接以 Plan 模式启动的会话。`/diff` 展示检查点之后的正向变化，rewind 预览保留恢复方向。问答的 Other 支持按 grapheme 移动光标、删除及编辑正文；多题可切换并保留答案，多题和多选在最终回看后提交。选项 preview 与长描述可翻页，切换选项保持选项行位置稳定，取消后会话仍可继续。
+
+运行中的状态行会在正文流、工具执行和多轮请求间持续显示，关闭弹窗后恢复。`↓ N tokens est.` 表示按已收到的正文、工具参数及思考文本估算的输出量；提供方 usage 到达后校准，并跨工具轮次累计。等待期间时间继续刷新，token 数仅在收到新输出或用量时变化。
 
 双 Esc 与 `/rewind` 共用完整恢复流程，默认停在 `(current)`，选择历史消息后再选择恢复范围。成功恢复对话后，原输入和剪贴板图片回到可编辑草稿，等待用户发送；Skill 与文件引用在再次提交时重新展开，文件图片不会重复成为剪贴板附件。新记录同时恢复该消息接受时的权限模式和 Plan 返回模式，但历史记录不能授予当前会话未获准的 bypass。预览和只恢复文件不会恢复草稿或改变对话权限；旧记录缺少模式元数据时保留当前模式。
 

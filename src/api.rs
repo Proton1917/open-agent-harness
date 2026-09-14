@@ -33,6 +33,28 @@ pub struct ModelClient {
     model_routes: Arc<RwLock<HashMap<String, ModelRoute>>>,
     effort: Option<ReasoningEffort>,
     retry_sink: Option<Arc<dyn Fn(ApiRetryEvent) + Send + Sync>>,
+    output_progress_sink: Option<Arc<dyn Fn(ApiOutputProgress) + Send + Sync>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ApiOutputProgress {
+    pub output_tokens: u64,
+    pub estimated: bool,
+}
+
+impl ApiOutputProgress {
+    fn from_output(bytes: usize, reported: Option<u64>, complete: bool) -> Self {
+        match reported.filter(|tokens| *tokens > 0 || complete && bytes == 0) {
+            Some(output_tokens) => Self {
+                output_tokens,
+                estimated: false,
+            },
+            None => Self {
+                output_tokens: bytes.saturating_add(2) as u64 / 4,
+                estimated: true,
+            },
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -159,6 +181,7 @@ impl ModelClient {
             model_routes: Arc::new(RwLock::new(HashMap::new())),
             effort: None,
             retry_sink: None,
+            output_progress_sink: None,
         })
     }
 
@@ -184,6 +207,13 @@ impl ModelClient {
 
     pub fn set_retry_sink(&mut self, sink: Option<Arc<dyn Fn(ApiRetryEvent) + Send + Sync>>) {
         self.retry_sink = sink;
+    }
+
+    pub fn set_output_progress_sink(
+        &mut self,
+        sink: Option<Arc<dyn Fn(ApiOutputProgress) + Send + Sync>>,
+    ) {
+        self.output_progress_sink = sink;
     }
 
     fn notify_retry(&self, attempt: u32, delay: Duration, reason: impl Into<String>) {
@@ -241,6 +271,9 @@ impl ModelClient {
             bail!("model request 超过 {MAX_REQUEST_BYTES} 字节限制")
         }
         let mut last_error = None;
+        if let Some(sink) = &self.output_progress_sink {
+            sink(ApiOutputProgress::from_output(0, None, false));
+        }
         for attempt in 0..4u32 {
             let mut request = http
                 .post(messages_url.clone())
@@ -271,6 +304,7 @@ impl ModelClient {
                         response,
                         endpoint.api_format,
                         on_text_delta,
+                        self.output_progress_sink.as_deref(),
                         endpoint.token.as_deref(),
                     )
                     .await;
@@ -292,6 +326,13 @@ impl ModelClient {
                 let mut response = parse_response(endpoint.api_format, value)
                     .context("API 返回了无效的 model response")?;
                 redact_response(&mut response, endpoint.token.as_deref());
+                if let Some(sink) = &self.output_progress_sink {
+                    sink(ApiOutputProgress::from_output(
+                        response_output_bytes(&response),
+                        response.usage.as_ref().map(|usage| usage.output_tokens),
+                        true,
+                    ));
+                }
                 return Ok(MessageResult {
                     response,
                     streamed_text: false,
@@ -338,6 +379,7 @@ async fn parse_sse(
     response: reqwest::Response,
     api_format: ApiFormat,
     on_text_delta: Option<&(dyn Fn(&str) + Send + Sync)>,
+    on_output_progress: Option<&(dyn Fn(ApiOutputProgress) + Send + Sync)>,
     secret: Option<&str>,
 ) -> Result<MessageResult> {
     if response
@@ -352,6 +394,33 @@ async fn parse_sse(
     let mut received = 0usize;
     let mut decoder = StreamDecoder::new(api_format)?;
     let mut streamed_text = false;
+    let mut last_progress = None;
+    let mut reported_anchor = None;
+    let mut emit_progress = |decoder: &StreamDecoder| {
+        if let Some(sink) = on_output_progress {
+            let (bytes, reported) = decoder.output_progress();
+            if let Some(tokens) = reported.filter(|tokens| *tokens > 0) {
+                if reported_anchor.is_none_or(|(previous, _)| previous != tokens) {
+                    reported_anchor = Some((tokens, bytes));
+                }
+            }
+            let progress = if let Some((tokens, at_bytes)) = reported_anchor {
+                let extra = bytes.saturating_sub(at_bytes);
+                ApiOutputProgress {
+                    output_tokens: tokens.saturating_add(
+                        ApiOutputProgress::from_output(extra, None, false).output_tokens,
+                    ),
+                    estimated: extra > 0,
+                }
+            } else {
+                ApiOutputProgress::from_output(bytes, None, false)
+            };
+            if last_progress != Some(progress) {
+                sink(progress);
+                last_progress = Some(progress);
+            }
+        }
+    };
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| opaque_transport_error("读取 SSE chunk", &error))?;
         received = received
@@ -366,6 +435,7 @@ async fn parse_sse(
                 bail!("SSE frame 超过 {MAX_SSE_FRAME_BYTES} 字节限制")
             }
             streamed_text |= decode_sse_frame(&buffer[frame], &mut decoder, on_text_delta, secret)?;
+            emit_progress(&decoder);
         }
         if frames.pending_len(buffer.len()) > MAX_SSE_FRAME_BYTES {
             bail!("SSE frame 超过 {MAX_SSE_FRAME_BYTES} 字节限制")
@@ -380,17 +450,43 @@ async fn parse_sse(
             bail!("SSE frame 超过 {MAX_SSE_FRAME_BYTES} 字节限制")
         }
         streamed_text |= decode_sse_frame(&buffer[frame], &mut decoder, on_text_delta, secret)?;
+        emit_progress(&decoder);
     }
     let pending = frames.pending(&buffer);
     if !pending.iter().all(u8::is_ascii_whitespace) {
         streamed_text |= decode_sse_frame(pending, &mut decoder, on_text_delta, secret)?;
+        emit_progress(&decoder);
     }
+    let (output_bytes, _) = decoder.output_progress();
     let mut response = decoder.finish()?;
     redact_response(&mut response, secret);
+    if let Some(sink) = on_output_progress {
+        sink(ApiOutputProgress::from_output(
+            output_bytes.max(response_output_bytes(&response)),
+            response.usage.as_ref().map(|usage| usage.output_tokens),
+            true,
+        ));
+    }
     Ok(MessageResult {
         response,
         streamed_text,
     })
+}
+
+fn response_output_bytes(response: &ModelResponse) -> usize {
+    response
+        .content
+        .iter()
+        .map(|block| match block["type"].as_str() {
+            Some("text") => block["text"].as_str().map_or(0, str::len),
+            Some("thinking") => block["thinking"].as_str().map_or(0, str::len),
+            Some("tool_use") => {
+                block["name"].as_str().map_or(0, str::len) + block["input"].to_string().len()
+            }
+            Some("provider_state") => block["reasoning"].as_str().map_or(0, str::len),
+            _ => 0,
+        })
+        .sum()
 }
 
 fn decode_sse_frame(
@@ -741,6 +837,18 @@ fn truncate(value: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_progress_keeps_estimates_when_usage_is_missing_or_zero() {
+        for reported in [None, Some(0)] {
+            let progress = ApiOutputProgress::from_output(80, reported, true);
+            assert_eq!(progress.output_tokens, 20);
+            assert!(progress.estimated);
+        }
+        let progress = ApiOutputProgress::from_output(80, Some(250), true);
+        assert_eq!(progress.output_tokens, 250);
+        assert!(!progress.estimated);
+    }
     use serde_json::json;
 
     fn endpoint(base_url: &str, messages_path: &str) -> EndpointConfig {
@@ -864,7 +972,7 @@ mod tests {
         assert!(!format!("{error:?}").contains(sentinel));
 
         let response = truncated_response("text/event-stream", sentinel).await;
-        let error = parse_sse(response, ApiFormat::Messages, None, None)
+        let error = parse_sse(response, ApiFormat::Messages, None, None, None)
             .await
             .err()
             .expect("truncated SSE body must fail");

@@ -4385,6 +4385,7 @@ fn emit_query_event(
             "uuid":Uuid::new_v4(), "session_id":session_id
         })),
         QueryEvent::TurnStarted
+        | QueryEvent::OutputProgress { .. }
         | QueryEvent::RequestStarted { .. }
         | QueryEvent::RequestRetry { .. }
         | QueryEvent::TurnFinished { .. } => None,

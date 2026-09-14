@@ -353,6 +353,64 @@ pub(crate) enum StreamDecoder {
 }
 
 impl StreamDecoder {
+    /// Counts decoded output, not SSE envelopes, signatures or encrypted state.
+    /// Reading string lengths keeps each snapshot bounded by the block count.
+    pub(crate) fn output_progress(&self) -> (usize, Option<u64>) {
+        let (bytes, usage) = match self {
+            Self::Messages(stream) => (
+                stream
+                    .blocks
+                    .iter()
+                    .map(|(index, block)| match block["type"].as_str() {
+                        Some("text") => output_string_bytes(&block["text"]),
+                        Some("thinking") => output_string_bytes(&block["thinking"]),
+                        Some("tool_use") => {
+                            output_string_bytes(&block["name"])
+                                + stream.partial_json.get(index).map_or_else(
+                                    || stream.tool_input_bytes.get(index).copied().unwrap_or(0),
+                                    String::len,
+                                )
+                        }
+                        _ => 0,
+                    })
+                    .sum(),
+                stream.usage.as_ref(),
+            ),
+            Self::ChatCompletions(stream) => (
+                stream.text.len()
+                    + stream.reasoning.len()
+                    + stream
+                        .reasoning_details
+                        .iter()
+                        .map(|detail| {
+                            output_string_bytes(&detail["text"])
+                                + output_string_bytes(&detail["summary"])
+                        })
+                        .sum::<usize>()
+                    + stream
+                        .calls
+                        .values()
+                        .map(|call| call.name.len() + call.arguments.len())
+                        .sum::<usize>(),
+                stream.usage.as_ref(),
+            ),
+            Self::Responses(stream) => (
+                stream
+                    .content_parts
+                    .values()
+                    .map(|part| part.streamed.len())
+                    .sum::<usize>()
+                    + stream
+                        .calls
+                        .values()
+                        .map(|call| call.name.len() + call.arguments.len())
+                        .sum::<usize>(),
+                stream.event_usage.as_ref(),
+            ),
+        };
+        (bytes, usage.map(|usage| usage.output_tokens))
+    }
+
     pub(crate) fn new(format: ApiFormat) -> Result<Self> {
         match format {
             ApiFormat::Messages => Ok(Self::Messages(MessagesStream::default())),
@@ -389,6 +447,10 @@ impl StreamDecoder {
             Self::Responses(stream) => stream.finish(),
         }
     }
+}
+
+fn output_string_bytes(value: &Value) -> usize {
+    value.as_str().map_or(0, str::len)
 }
 
 fn encode_chat_request(request: RequestParts<'_>) -> Result<Value> {
@@ -1605,6 +1667,7 @@ pub(crate) struct MessagesStream {
     blocks: BTreeMap<usize, Value>,
     active_blocks: BTreeSet<usize>,
     partial_json: HashMap<usize, String>,
+    tool_input_bytes: HashMap<usize, usize>,
     stop_reason: Option<String>,
     usage: Option<Usage>,
     started: bool,
@@ -1675,6 +1738,10 @@ impl MessagesStream {
                     .cloned()
                     .context("content_block_start 缺少 content_block")?;
                 validate_messages_stream_block_start(&mut block)?;
+                if block["type"] == "tool_use" {
+                    self.tool_input_bytes
+                        .insert(index, block["input"].to_string().len());
+                }
                 let initial_text = if block.get("type").and_then(Value::as_str) == Some("text") {
                     block
                         .get("text")
@@ -1762,6 +1829,9 @@ impl MessagesStream {
                     bail!("SSE content_block_stop 没有对应的打开 block")
                 }
                 if let Some(partial) = self.partial_json.remove(&index) {
+                    if !partial.is_empty() {
+                        self.tool_input_bytes.insert(index, partial.len());
+                    }
                     // An all-whitespace accumulation means the provider
                     // streamed an empty input_json_delta for a no-argument
                     // call; keep the block-start input (normalized to {}).
@@ -3396,6 +3466,75 @@ fn zero_usage() -> Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_progress_counts_messages_arguments_and_thinking_without_signatures() {
+        let mut stream = StreamDecoder::new(ApiFormat::Messages).unwrap();
+        for event in [
+            json!({"type":"message_start","message":{"id":"numeric-progress","type":"message","role":"assistant","content":[],"usage":{"input_tokens":10,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"hide"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"more"}}),
+        ] {
+            stream.apply(event, None).unwrap();
+        }
+        assert_eq!(stream.output_progress(), (8, Some(1)));
+        stream.apply(json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"opaque".repeat(100)}}), None).unwrap();
+        assert_eq!(stream.output_progress().0, 8);
+        stream
+            .apply(json!({"type":"content_block_stop","index":0}), None)
+            .unwrap();
+        stream.apply(json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"numeric-read","name":"Read","input":{}}}), None).unwrap();
+        let arguments = "{\"path\":\"a\"}";
+        stream.apply(json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":arguments}}), None).unwrap();
+        let expected = 8 + "Read".len() + arguments.len();
+        assert_eq!(stream.output_progress().0, expected);
+        stream
+            .apply(json!({"type":"content_block_stop","index":1}), None)
+            .unwrap();
+        assert_eq!(stream.output_progress().0, expected);
+        stream.apply(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1234}}), None).unwrap();
+        assert_eq!(stream.output_progress(), (expected, Some(1234)));
+        stream.apply(json!({"type":"message_stop"}), None).unwrap();
+        stream.finish().unwrap();
+    }
+
+    #[test]
+    fn output_progress_uses_reconciled_chat_and_responses_buffers() {
+        let mut chat = StreamDecoder::new(ApiFormat::ChatCompletions).unwrap();
+        chat.apply(json!({"id":"numeric-chat","choices":[{"index":0,"delta":{"reasoning_content":"thought", "tool_calls":[{"index":0,"id":"call","function":{"name":"Read","arguments":"{"}}]},"finish_reason":null}]}), None).unwrap();
+        assert_eq!(chat.output_progress().0, "thoughtRead{".len());
+        chat.apply(json!({"id":"numeric-chat","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"Read","arguments":"}"}}]},"finish_reason":"tool_calls"}]}), None).unwrap();
+        assert_eq!(chat.output_progress().0, "thoughtRead{}".len());
+        chat.apply(json!({"id":"numeric-chat","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":800}}), None).unwrap();
+        let snapshot = chat.output_progress();
+        assert_eq!(snapshot.1, Some(800));
+        chat.apply(json!({"id":"numeric-chat","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":800}}), None).unwrap();
+        assert_eq!(
+            chat.output_progress(),
+            snapshot,
+            "usage snapshots must not accumulate twice"
+        );
+        chat.mark_done().unwrap();
+        chat.finish().unwrap();
+
+        let mut responses = StreamDecoder::new(ApiFormat::Responses).unwrap();
+        for event in [
+            json!({"type":"response.created","response":{"id":"numeric-response","status":"in_progress"}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc","call_id":"call","name":"Read","arguments":"","status":"in_progress"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"}),
+        ] {
+            responses.apply(event, None).unwrap();
+        }
+        assert_eq!(responses.output_progress().0, "Read{}".len());
+        responses.apply(json!({"type":"response.function_call_arguments.done","output_index":0,"arguments":"{}"}), None).unwrap();
+        assert_eq!(
+            responses.output_progress().0,
+            "Read{}".len(),
+            "done snapshots must not duplicate streamed arguments"
+        );
+        responses.apply(json!({"type":"response.in_progress","response":{"id":"numeric-response","usage":{"input_tokens":10,"output_tokens":700}}}), None).unwrap();
+        assert_eq!(responses.output_progress().1, Some(700));
+    }
 
     fn tools() -> Vec<Value> {
         vec![json!({
