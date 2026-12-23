@@ -90,7 +90,7 @@ scripts/audit-harness.sh
 - [ ] The complete test and release compilation logs contain zero warnings.
 - [ ] Documentation accurately describes what the code actually guarantees.
 
-By submitting a contribution, you agree that your original contribution is licensed under this repository’s MIT License.
+By submitting a new contribution, you agree to license your original contribution under this repository’s [MITNC-1.0](LICENSE) license.
 
 ---
 
@@ -205,4 +205,4 @@ OAH_DIFFERENTIAL_SPEC="$HOME/.open-agent-harness/testing/terminal-reference.json
 - [ ] 完整测试与 release 编译日志为零 warning。
 - [ ] 文档只声明代码真正能够保证的行为。
 
-提交贡献即表示你同意将自己的原创贡献按本仓库 MIT License 授权。
+提交新的贡献即表示你同意将自己的原创贡献按本仓库 [MITNC-1.0](LICENSE) 许可授权。

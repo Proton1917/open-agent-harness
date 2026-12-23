@@ -20,7 +20,7 @@ Yes: a company that speaks endlessly of being “beneficial to humanity” has d
 
 None of that premise depends on rumor. The company publishes the [countries it supports](https://www.anthropic.com/supported-countries), says it uses [IP-derived location to enforce its terms](https://privacy.anthropic.com/en/articles/11186740-does-claude-use-my-location), requires [physical presence and a phone number from a supported location](https://support.anthropic.com/en/articles/8325609-how-do-i-sign-up-for-claude-pro), has announced restrictions reaching [foreign subsidiaries by ownership](https://www.anthropic.com/news/updating-restrictions-of-sales-to-unsupported-regions), and publicly argues for [stronger semiconductor export controls](https://www.anthropic.com/news/securing-america-s-compute-advantage-anthropic-s-position-on-the-diffusion-rule). The indictment here is an interpretation; its premises are their own publications.
 
-This repository is our answer. It has no account system, and therefore nobody to ban. It neither collects nor geofences users by source IP, and therefore recognizes no borders; network tools still validate destination addresses to prevent SSRF. It is MIT-licensed source code, and the long arm of export control cannot seize a text file that anyone can `git clone`. The whole implementation is below. No hidden lines, no nationality-dependent behavior.
+This repository is our answer. It has no account system, and therefore nobody to ban. It neither collects nor geofences users by source IP, and therefore recognizes no borders; network tools still validate destination addresses to prevent SSRF. It is source-available under MITNC-1.0, and the long arm of export control cannot seize a text file that anyone can `git clone`. The whole implementation is below. No hidden lines, no nationality-dependent behavior.
 
 ### Current implementation status
 
@@ -377,11 +377,11 @@ Anthropic presents itself as an “AI safety company” while doing three things
 
 When a company speaks of “the benefit of all humanity” while excluding a large fraction of humanity, that is not a safety philosophy. It is arrogance joined to calculation: safety as a story for investors, exclusion as a pledge to politics, and developers—all developers—as disposable pieces on the board.
 
-This project is the counterexample: a complete, usable coding-agent harness can be built by a few people, in one repository, under the MIT License. It is not mysterious and never was. It is not fortified and never should be. Code has no motherland; walls do. Our job is to prove there was nothing behind the wall.
+This project is the counterexample: a complete, usable coding-agent harness can be built by a few people, in one repository, under the MITNC-1.0 license. It is not mysterious and never was. It is not fortified and never should be. Code has no motherland; walls do. Our job is to prove there was nothing behind the wall.
 
 ### License
 
-MIT. See [LICENSE](LICENSE). For anyone, anywhere on Earth, without discrimination: take it, change it, replace it. No permission, no passport, and no gratitude required.
+Project-owned material is licensed under [MITNC-1.0](LICENSE) (`LicenseRef-MITNC-1.0`). Earlier MIT grants remain valid; third-party material and dependencies retain their own licenses.
 
 ---
 
@@ -397,7 +397,7 @@ MIT. See [LICENSE](LICENSE). For anyone, anywhere on Earth, without discriminati
 
 这些前提不靠传闻支撑。该公司公开列出自己的[服务地区](https://www.anthropic.com/supported-countries)，明确说会用 [IP 推断所在地以执行条款](https://privacy.anthropic.com/en/articles/11186740-does-claude-use-my-location)，要求用户[身处受支持地区并持有当地号码](https://support.anthropic.com/en/articles/8325609-how-do-i-sign-up-for-claude-pro)，宣布把限制按所有权延伸到[境外子公司](https://www.anthropic.com/news/updating-restrictions-of-sales-to-unsupported-regions)，也公开主张[强化先进芯片出口管制](https://www.anthropic.com/news/securing-america-s-compute-advantage-anthropic-s-position-on-the-diffusion-rule)。这里的控诉是我们的判断，事实前提则来自它自己的公告。
 
-我们对此的回应是这个仓库。它没有账号体系，因而无法封禁任何人；它不采集用户的来源 IP，也不按来源 IP 做地域封锁，因而不认识任何国界——网络工具仍会校验目标地址以防止 SSRF；它是 MIT 协议的源码，因而任何出口管制的长臂都够不到一份人人可以 `git clone` 的文本文件。以下是全部实现，没有一行藏着，也没有一行看人下菜。
+我们对此的回应是这个仓库。它没有账号体系，因而无法封禁任何人；它不采集用户的来源 IP，也不按来源 IP 做地域封锁，因而不认识任何国界——网络工具仍会校验目标地址以防止 SSRF；它是 MITNC-1.0 许可的可用源码，因而任何出口管制的长臂都够不到一份人人可以 `git clone` 的文本文件。以下是全部实现，没有一行藏着，也没有一行看人下菜。
 
 ## 当前实现状态
 
@@ -694,8 +694,8 @@ Anthropic 以“AI 安全公司”自居，实际做了三件事。其一，把�
 
 一家公司谈论“全人类的福祉”时把几分之一的人类排除在外，这不叫安全观，这叫傲慢加算计：安全是卖给投资人的故事，封锁是交给政治的投名状，而开发者——所有开发者——只是随时可弃的筹码。
 
-这个项目就是反证：一个完整可用的 coding-agent harness，几个人、一个仓库、MIT 协议就能做出来。它不神秘，从来都不神秘；它也不设防，从来不该设防。代码没有祖国，围墙才有；而我们负责证明，围墙里面没有东西。
+这个项目就是反证：一个完整可用的 coding-agent harness，几个人、一个仓库、MITNC-1.0 许可下就能做出来。它不神秘，从来都不神秘；它也不设防，从来不该设防。代码没有祖国，围墙才有；而我们负责证明，围墙里面没有东西。
 
 ## License
 
-MIT，见 [LICENSE](LICENSE)。对地球上任何角落的任何人，无差别地：拿走，改掉，替换。不需要许可，不需要护照，更不需要道谢。
+本仓库原创内容采用 [MITNC-1.0](LICENSE)（`LicenseRef-MITNC-1.0`）。此前版本已授予的 MIT 权利继续有效；第三方材料及依赖沿用各自的许可证。
